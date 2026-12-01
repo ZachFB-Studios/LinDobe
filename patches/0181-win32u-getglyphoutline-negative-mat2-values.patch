@@ -1,0 +1,43 @@
+win32u: keep negative MAT2 values negative when converting them to FT_Fixed.
+
+Audition's Effects > Special > Loudness Radar Meter (TC Electronic Radar.vst3) grew from 1.8 GB to over 12 GB in about
+15 s and was killed (3 of 3 full Effects runs, 2026-11-19). The plugin builds OpenGL font lists: for each of 6 Tahoma
+fonts and glyphs 0-255 it calls GetGlyphOutlineW(GGO_GRAY8_BITMAP) with MAT2 {1, 0, 0, -1} (a vertical flip) and
+stores the bitmap with glDrawPixels in a display list.
+
+FT_FixedFromFIXED() computed (int)value << 16 | (unsigned int)fract. OR-ing with an unsigned operand makes the result
+unsigned, so -1.0 (0xffff0000) widened to the 64-bit FT_Fixed as +65535.0: every glyph came back 65535 times as tall
+('A' at 9 px: 7x458745, 3669960 bytes instead of 7x7, 56 bytes), and the display lists kept all of it. 32-bit builds
+wrap back to -1 by accident. Computed arithmetically now: value * 65536 + fract (fract is the unsigned fraction, so
+-0.5 = {fract 0x8000, value -1} also comes out right).
+
+Test: tests/ggoflip/ggoflip.c (Tahoma 9-32 px, weights 500/700, glyphs 0-255, flip vs identity): before, the flip
+totals 0.8-8.1 GB per font; after, identical byte counts to identity. Audition 2027: Loudness Radar Meter opens
+"Effect - Loudness Radar" as on Windows, peak 1.68 GB. (Its OpenGL contents stay black and the dialog then hit the
+known d2d1 -> DXVK lock hang: separate, GAP-TRIAGE.)
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index 83d70f9..3285f55 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -269,13 +269,16 @@ static inline FT_Fixed FT_FixedFromFloat(double f)
+ 	return f * 0x10000;
+ }
+ 
+-/* 
+-   This function builds an FT_Fixed from a FIXED. It simply put f.value 
+-   in the highest 16 bits and f.fract in the lowest 16 bits of the FT_Fixed.
++/*
++   This function builds an FT_Fixed from a FIXED: f.value is the signed
++   integer part, f.fract the unsigned fraction in 1/65536 units. Computed
++   arithmetically so that a negative value stays negative where FT_Fixed is
++   64 bits wide (OR-ing with an unsigned fraction made it unsigned, so -1.0
++   became +65535.0).
+ */
+ static inline FT_Fixed FT_FixedFromFIXED(FIXED f)
+ {
+-    return (FT_Fixed)((int)f.value << 16 | (unsigned int)f.fract);
++    return (FT_Fixed)f.value * 65536 + f.fract;
+ }
+ 
+ static BOOL is_hinting_enabled(void)

@@ -1,0 +1,53 @@
+Backport of upstream DXVK 0847af33b7 "[dxvk] Lock allocator when creating imported and sparse allocations"
+(Ben Woodring, 2026-10-16; in DXVK master, not in 3.1.1).
+
+Why we need it: Audition's effect dialogs each make a Direct2D HWND render target, so DXVK creates a swapchain per
+dialog. importBufferResource/importImageResource and the sparse createAllocation took objects from the allocator's
+free list without m_mutex, racing allocations and frees on other threads. The free list then held a live object
+(its first word read 0x0000002000000001: use count 1, flag Imported), the next allocateMemory() dereferenced it
+inside the lock, Wine's user_callback_handler swallowed the access violation ("ignoring exception c0000005") and
+the lock_guard never ran its unlock, so the next dialog froze in RtlAcquireSRWLockExclusive (d2d1 FillRectangle or
+CreateHwndRenderTarget -> DXVK allocator). A lock-owner build of DXVK showed the UI thread itself as the holder,
+taken in DxvkMemoryAllocator::allocateMemory (2026-11-19).
+
+From 0847af33b77bf4006667530d0929b04a69864bdf Mon Sep 17 00:00:00 2001
+From: Ben Woodring <ben@chapelsoftware.com>
+Date: Fri, 16 Oct 2026 05:57:17 -0500
+Subject: [PATCH] [dxvk] Lock allocator when creating imported and sparse
+ allocations
+
+---
+ src/dxvk/dxvk_memory.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index fc18044d311..13562aa8b4c 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1306,6 +1306,8 @@ namespace dxvk {
+     const VkBufferCreateInfo&         createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+     const DxvkBufferImportInfo&       importInfo) {
++    std::lock_guard lock(m_mutex);
++
+     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+@@ -1325,6 +1327,8 @@ namespace dxvk {
+     const VkImageCreateInfo&          createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+           VkImage                     imageHandle) {
++    std::lock_guard lock(m_mutex);
++
+     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+@@ -1586,6 +1590,8 @@ namespace dxvk {
+   DxvkResourceAllocation* DxvkMemoryAllocator::createAllocation(
+           DxvkSparsePageTable*  sparsePageTable,
+     const DxvkAllocationInfo&   allocationInfo) {
++    std::lock_guard lock(m_mutex);
++
+     auto allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_sparsePageTable = sparsePageTable;

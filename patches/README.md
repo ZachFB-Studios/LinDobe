@@ -223,3 +223,39 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   (desktop, not Classic) threw "(unknown C++ exception)" and "can only init the Organize Module once" at every start
   (#56, traced by the reporter). Checked with Lightroom 10.0: both dialogs gone, library and Local tab work;
   tests/winrt/apiinfo.c passes; Wine's own wintypes tests have 0 failures.
+- 0181 (2026-11-19): win32u: negative MAT2 values stay negative in FT_FixedFromFIXED (-1.0 widened to +65535.0).
+  Audition's Loudness Radar Meter (vertically flipped glyphs for OpenGL font lists) grew to 12 GB and was killed;
+  it now opens at 1.68 GB, as on Windows. tests/ggoflip/ggoflip.c: flipped and identity glyphs have equal sizes.
+- 0182 (2026-11-19): d2d1: an HWND render target whose window is destroyed releases its swapchain; EndDraw, Resize
+  and CheckWindowState then answer D2DERR_RECREATE_TARGET. Audition's panels went black after many workspace
+  changes (each kept 278 MB of video memory, now 182). tests/d2dleak: 56 -> 184 MB before, flat at 58 MB after.
+- 0183 (2026-11-20): msvcp110/120/140 implement std::_Throw_Cpp_error (a std::system_error, as MSVC's STL) instead
+  of the aborting stub. Premiere 2027 called it after vkAllocateMemory faulted with its GPU memory full; the stub
+  killed the thread and Premiere hung. tests/misc/throwcpp.c: abort before, system_error after.
+- 0184 (2026-11-21): shell32 delivers file system changes (ReadDirectoryChangesW, one thread per watched folder) to
+  SHChangeNotifyRegister clients with SHCNRF_InterruptLevel; before, only SHChangeNotify calls from the same
+  process reached them. Premiere 2027's Production panel never showed projects added to the Production folder,
+  and Refresh All Projects stayed greyed. tests/misc/shnotify.c: create/rename/delete FAIL before, PASS after.
+- 0185 (2026-11-21): server: a subtree directory watch also watches the subdirectories that exist when it
+  starts (breadth first, real directories only, at most 16384 per watch); before, only subfolders created
+  later were seen. tests/misc/dirwatch.c checks 3 and 4: FAIL before, PASS after.
+- 0186 (2026-11-22): winhttp: a request on an async session with no status callback runs synchronously.
+  After Effects 2027's help library opens an async session without a callback and queries the headers
+  straight after sending; the queued send had not run, so every Help item said "Unable to display online
+  help". Help > After Effects Help now gets 200 OK and opens the page in the web browser.
+- 0187 (2026-11-22): win32u: full window handles are sign-extended, as the server's. Zero-extended full handles
+  stopped matching once a handle's generation reached 0x8000; SetParent then reached winex11 with a handle it
+  did not know, and After Effects 2027's docked panels kept their top-level X windows (black boxes over the
+  menu bar, menus out of reach). No stray windows after the change.
+- 0188 (2026-11-24): winex11: Vulkan surfaces use their own X connection instead of gdi_display. NVIDIA's driver
+  presents holding its own lock and waits for the X display, while another thread held the display inside an Xlib
+  call into NVIDIA's GLX code waiting for that lock: Photoshop 2027 hung after scripted document opens (black or
+  frozen canvas, Layers panel greyed) after 238 and 272 open cycles. With the patch: an hour each, 1388 and 1410
+  cycles, no hang.
+- 0189 (2026-11-29): winex11: unmanaged popups (menus, combo lists) are mapped with _NET_WM_WINDOW_OPACITY 0 and
+  made opaque by the surface flush that puts their first frame, or after WINE_POPUP_VEIL ms (default 150; 0 off).
+  Moving along Photoshop's menu bar flashed menus black (#64). Pointer sweep across the menu bar on an Iris Xe
+  squeezed to 2 cores and 4 GB: 79 of 118 menus black for 10-62 ms before; 0 of 119 after.
+- patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
+  (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
+  in DXVK's allocator; 207 of 207 dialogs open in one session with it.

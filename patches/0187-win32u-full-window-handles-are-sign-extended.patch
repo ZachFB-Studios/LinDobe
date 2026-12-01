@@ -1,0 +1,29 @@
+win32u: full window handles are sign-extended, as the server's.
+
+USER_HANDLE_FROM_INDEX built a window's full handle with UlongToHandle (zero-extended), while handles that come
+from the server (wine_server_ptr_handle) are sign-extended, as on 64-bit Windows. Once a handle's generation
+reaches 0x8000 the two forms differ (0x00000000f8341722 against 0xfffffffff8341722), and code that compares or
+looks up handles misses. Found 2026-11-22 in After Effects 2027: its panel framework (Drover) creates each
+panel top-level, then moves it into the dock with SetParent. NtUserSetParent passed the zero-extended handle to
+the display driver, winex11 did not find the window's data (stored under the sign-extended handle at creation)
+and kept the panel's top-level X window: black boxes at the top left of the screen, over the menu bar (File,
+Edit), at the size of the panel they belonged to (the Timeline, a panel header, the Effects & Presets search
+field). Seen after start and after a file dialog or another program had the focus; menus could not be opened.
+
+Full handles are now sign-extended (LongToHandle), the form the server and Windows use. After the change: no
+stray X windows at start, after a file dialog, after the web browser had the focus, or after a workspace reset.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -39,7 +39,10 @@
+ 
+ 
+ #define USER_HANDLE_TO_INDEX(hwnd) ((LOWORD(hwnd) - FIRST_USER_HANDLE) >> 1)
+-#define USER_HANDLE_FROM_INDEX(index, generation) UlongToHandle( (index << 1) + FIRST_USER_HANDLE + (generation << 16) )
++/* sign-extended, as handles from the server (wine_server_ptr_handle) and on 64-bit Windows: with a generation of
++ * 0x8000 or more, a zero-extended full handle no longer matched the one the window was created with, and the
++ * display driver did not find its data (a re-parented window kept its top-level X window, a black box) */
++#define USER_HANDLE_FROM_INDEX(index, generation) LongToHandle( (LONG)((index << 1) + FIRST_USER_HANDLE + (generation << 16)) )
+ 
+ static const struct ratio no_dpi;
+ 

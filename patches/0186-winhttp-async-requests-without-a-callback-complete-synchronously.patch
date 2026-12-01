@@ -1,0 +1,88 @@
+winhttp: a request on an async session with no status callback completes synchronously.
+
+After Effects 2027's "Adobe Help Integration Library" opens its session with WINHTTP_FLAG_ASYNC but never
+sets a status callback, then calls WinHttpSendRequest, WinHttpReceiveResponse and WinHttpQueryHeaders
+straight after each other. Wine queued the send and returned at once, so the headers query found no
+response and every Help menu item showed "Unable to display online help" although the network was up.
+Without a callback nobody can be told when an async step finishes, and the program goes on as if each
+call had completed.
+
+A request now counts as async only when its session has WINHTTP_FLAG_ASYNC and a status callback is set
+(request_is_async); otherwise send, receive, query-data-available, read and write run synchronously, as
+they do for sync sessions. Programs that set a callback are unchanged.
+
+Found 2026-11-22 while writing the After Effects manual: with the patch, Help > After Effects Help gets
+200 OK from the help configuration service and opens the page in the web browser.
+
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -2470,6 +2470,15 @@
+     return ERROR_SUCCESS;
+ }
+ 
++/* An async session's request that has no status callback: the app cannot learn when an operation completes,
++ * so it runs synchronously, on the app's thread. After Effects' help (Adobe Help Integration Library) opens an
++ * async session, sets no callback and calls WinHttpReceiveResponse and WinHttpQueryHeaders straight after
++ * WinHttpSendRequest; queued, the send had not started and help reported "connect to the internet". */
++static BOOL request_is_async( struct request *request )
++{
++    return (request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) && request->hdr.callback;
++}
++
+ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD headers_len, void *optional,
+                            DWORD optional_len, DWORD total_len, DWORD_PTR context, BOOL async )
+ {
+@@ -2639,7 +2648,7 @@
+ 
+     if (headers && !headers_len) headers_len = lstrlenW( headers );
+ 
+-    if (request->connect->hdr.flags & WINHTTP_FLAG_ASYNC)
++    if (request_is_async( request ))
+     {
+         struct send_request *s;
+ 
+@@ -3297,7 +3306,7 @@
+ 
+ static DWORD receive_response( struct request *request )
+ {
+-    BOOL async = request->connect->hdr.flags & WINHTTP_FLAG_ASYNC;
++    BOOL async = request_is_async( request );
+     DWORD ret, size, query, status;
+ 
+     TRACE( "request state %d\n", request->state );
+@@ -3429,7 +3438,7 @@
+         return FALSE;
+     }
+ 
+-    if ((request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) && request->state == REQUEST_STATE_REQUEST_SENT
++    if (request_is_async( request ) && request->state == REQUEST_STATE_REQUEST_SENT
+         && request->queue.thread_id == GetCurrentThreadId())
+     {
+         /* Called from a callback of this request's own task (usually SENDREQUEST_COMPLETE):
+@@ -3523,7 +3532,7 @@
+         return FALSE;
+     }
+ 
+-    if (!(async = request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) || skip_async_queue( request, &wont_block, 1 ))
++    if (!(async = request_is_async( request )) || skip_async_queue( request, &wont_block, 1 ))
+     {
+         ret = query_data_available( request, available, async );
+     }
+@@ -3650,7 +3659,7 @@
+         return FALSE;
+     }
+ 
+-    if (!(async = request->connect->hdr.flags & WINHTTP_FLAG_ASYNC) || skip_async_queue( request, &wont_block, to_read ))
++    if (!(async = request_is_async( request )) || skip_async_queue( request, &wont_block, to_read ))
+     {
+         ret = read_data( request, buffer, to_read, read, async );
+     }
+@@ -3763,7 +3772,7 @@
+         return FALSE;
+     }
+ 
+-    if (!(request->connect->hdr.flags & WINHTTP_FLAG_ASYNC))
++    if (!request_is_async( request ))
+     {
+         ret = write_data( request, buffer, to_write, written, FALSE );
+     }

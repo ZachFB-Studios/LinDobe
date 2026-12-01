@@ -1,0 +1,102 @@
+winex11: Vulkan surfaces use their own X connection.
+
+Vulkan surfaces were created on gdi_display, so the host driver presented on the connection Wine's own threads
+use for everything else. NVIDIA's driver (620.70) presents from the application's queue thread holding a driver
+lock and, needing the X socket (xcb_present_query_capabilities, then Xlib's return_socket), waits for the
+display lock. Another thread painting (BeginPaint/GetDCEx, SetWindowPos) held that display lock inside an Xlib
+call that runs NVIDIA's GLX code, which waits for the same driver lock. Found 2026-11-23/24 in Photoshop 2027 on
+an RTX 4070 laptop (GAP-TRIAGE row 24): after scripted document opens the process stopped answering, the canvas
+black or frozen and the Layers panel greyed; five times in a day of scripted work, and after 238 and 272 cycles
+of a loop of opens (about 10 minutes). Native stacks taken in the hung process (a signal handler printing each
+thread's stack): the UI thread in libGLX_nvidia waiting on a driver mutex, vkd3d_queue in xcb waiting for Xlib's
+display lock, a third thread waiting for the same lock in XShmPutImage.
+
+The surfaces now use one more connection, opened on first use (gdi_display if it cannot be opened). X window ids
+are global; gdi_display is flushed before a surface is made so the window exists on the server. BadWindow,
+BadDrawable and BadGC on that connection are ignored as on gdi_display: the driver queries windows that may just
+have been destroyed (without this, Photoshop exited on a BadWindow from X_GetWindowAttributes after closing a
+document). The same loop then ran an hour twice without a hang, an X error or a lost device: 1388 cycles
+with diagnostics in the build, 1410 with only this patch.
+
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -46,19 +46,45 @@
+ 
+ static const struct vulkan_driver_funcs x11drv_vulkan_driver_funcs;
+ 
++/* Vulkan surfaces use their own X connection, not gdi_display. The host driver presents from
++ * its own threads on the surface's connection, holding its own lock while it waits for the
++ * display; on gdi_display that met Xlib and GLX calls of other threads that hold the display
++ * and wait for the same driver lock (NVIDIA 620: Photoshop's UI thread painting, its vkd3d
++ * queue thread presenting, each waiting for the other). X window ids are global, so a window
++ * created on gdi_display works on this connection once gdi_display is flushed. */
++static pthread_once_t vulkan_display_once = PTHREAD_ONCE_INIT;
++Display *vulkan_display;
++
++static void open_vulkan_display(void)
++{
++    if (!(vulkan_display = XOpenDisplay( NULL )))
++    {
++        WARN( "cannot open a display for Vulkan surfaces, using gdi_display\n" );
++        vulkan_display = gdi_display;
++    }
++}
++
++static Display *get_vulkan_display(void)
++{
++    pthread_once( &vulkan_display_once, open_vulkan_display );
++    return vulkan_display;
++}
++
+ static VkResult X11DRV_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *handle )
+ {
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+     VkXlibSurfaceCreateInfoKHR info =
+     {
+         .sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+-        .dpy = gdi_display,
++        .dpy = get_vulkan_display(),
+         .window = surface->window,
+     };
+     VkResult res;
+ 
+     TRACE( "%s %p %p\n", debugstr_client_surface( client ), instance, handle );
+ 
++    XFlush( gdi_display );  /* the window was created on gdi_display */
++
+     if ((res = instance->p_vkCreateXlibSurfaceKHR( instance->host.instance, &info, NULL /* allocator */, handle ))) return res;
+     TRACE( "Created surface 0x%s\n", wine_dbgstr_longlong( *handle ) );
+ 
+@@ -69,7 +95,7 @@
+ {
+     struct vulkan_instance *instance = physical_device->instance;
+     TRACE( "%p %u\n", physical_device, index );
+-    return instance->p_vkGetPhysicalDeviceXlibPresentationSupportKHR( physical_device->host.physical_device, index, gdi_display,
++    return instance->p_vkGetPhysicalDeviceXlibPresentationSupportKHR( physical_device->host.physical_device, index, get_vulkan_display(),
+                                                                       default_visual.visual->visualid );
+ }
+ 
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -306,6 +306,7 @@
+  */
+ 
+ extern Display *gdi_display;  /* display to use for all GDI functions */
++extern Display *vulkan_display;  /* display of the host Vulkan surfaces (vulkan.c) */
+ 
+ /* X11 GDI palette driver */
+ 
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -212,8 +212,9 @@
+     /* the clipboard display interacts with external windows, ignore all errors */
+     if (display == clipboard_display) return TRUE;
+ 
+-    /* ignore a number of errors on gdi display caused by creating/destroying windows */
+-    if (display == gdi_display)
++    /* ignore a number of errors on gdi display caused by creating/destroying windows; the same on the
++     * Vulkan surfaces' display, where the host driver queries a window that may just have been destroyed */
++    if (display == gdi_display || (vulkan_display && display == vulkan_display))
+     {
+         if (event->error_code == BadDrawable ||
+             event->error_code == BadGC ||

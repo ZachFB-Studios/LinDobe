@@ -1,0 +1,151 @@
+d2d1: release the swapchain of an HWND render target whose window is destroyed.
+
+Audition's panels went black after a few dozen workspace changes in one session (2026-11-19: the illustrated-manual
+run reset the layout once per menu section): the GPU was full (7.8 of 8 GB, all Audition) and DXVK failed every new
+swapchain with VK_ERROR_INITIALIZATION_FAILED (1654 times). Window > Workspace > Reset to Saved Layout destroys and
+recreates 19 panel windows; Audition keeps one reference to each old panel's HWND render target (refcount history:
+every one ends at 1, the extra reference from Audition's own dvaui code; its windows are gone, IsWindow false), so
+each kept its DXGI swapchain and back buffer: 278 MB of video memory per workspace change.
+
+A render target whose window is destroyed can never draw to it again. When a new HWND render target is made (which
+is when windows come and go), every listed target whose window is gone gives up its swapchain; a 1x1 target bitmap
+takes the back buffer's place in its device context so a late draw stays harmless, and EndDraw, Resize and
+CheckWindowState answer D2DERR_RECREATE_TARGET / occluded, which tells the application to make a new target.
+
+Test: tests/d2dleak (mode c: destroy the window, keep the render target, 200 rounds): before 56 -> 184 MB and
+EndDraw on a dead window returns S_OK; after flat at 58 MB and D2DERR_RECREATE_TARGET. Modes a and b (release in
+either order) unchanged at 40 MB. Audition: every dropped swapchain fully released (40 of 40, refcount 0); growth per
+workspace change 278 -> 182 MB. The rest is not D2D bitmaps (their total stays at 71 MB) and is still open
+(docs/GAP-TRIAGE.md).
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 91cf877..4c44c50 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -299,6 +299,7 @@ struct d2d_hwnd_render_target
+     HWND hwnd;
+ 
+     D2D1_RENDER_TARGET_PROPERTIES desc;
++    struct list entry;      /* in hwnd_targets: let go of the GPU memory once the window is destroyed */
+ };
+ 
+ HRESULT d2d_hwnd_render_target_init(struct d2d_hwnd_render_target *render_target, ID2D1Factory1 *factory,
+diff --git a/dlls/d2d1/hwnd_render_target.c b/dlls/d2d1/hwnd_render_target.c
+index dc0dbc6..9799fff 100644
+--- a/dlls/d2d1/hwnd_render_target.c
++++ b/dlls/d2d1/hwnd_render_target.c
+@@ -31,6 +31,8 @@ static HRESULT d2d_hwnd_render_target_present(IUnknown *outer_unknown)
+     struct d2d_hwnd_render_target *render_target = impl_from_IUnknown(outer_unknown);
+     HRESULT hr;
+ 
++    if (!render_target->swapchain)
++        return D2DERR_RECREATE_TARGET;
+     if (FAILED(hr = IDXGISwapChain_Present(render_target->swapchain, render_target->sync_interval, 0)))
+         WARN("Present failed, %#lx.\n", hr);
+ 
+@@ -42,6 +44,61 @@ static inline struct d2d_hwnd_render_target *impl_from_ID2D1HwndRenderTarget(ID2
+     return CONTAINING_RECORD(iface, struct d2d_hwnd_render_target, ID2D1HwndRenderTarget_iface);
+ }
+ 
++/* Render targets whose window is destroyed while the application still holds them. Audition keeps one reference
++ * to every panel's render target after its panel window is destroyed (a workspace change destroys and recreates 19
++ * panels); each one kept its swapchain and back buffer, about 15 MB of video memory under DXVK, until the GPU was
++ * full and new panels stayed black. Such a target can never draw to its window again: its swapchain and back buffer
++ * are released (a 1x1 target bitmap takes the back buffer's place, so a late draw stays harmless) and EndDraw
++ * returns D2DERR_RECREATE_TARGET, which tells the application to make a new one. Checked whenever a new HWND render
++ * target is made, which is when windows come and go. */
++static struct list hwnd_targets = LIST_INIT(hwnd_targets);
++static SRWLOCK hwnd_targets_lock = SRWLOCK_INIT;
++
++static void d2d_hwnd_render_target_drop_buffers(struct d2d_hwnd_render_target *render_target)
++{
++    D2D1_BITMAP_PROPERTIES1 props = {render_target->desc.pixelFormat, 96.0f, 96.0f, D2D1_BITMAP_OPTIONS_TARGET, NULL};
++    ID2D1DeviceContext *context;
++    ID2D1Bitmap1 *tiny;
++
++    if (SUCCEEDED(ID2D1RenderTarget_QueryInterface(render_target->dxgi_target, &IID_ID2D1DeviceContext,
++            (void **)&context)))
++    {
++        if (SUCCEEDED(ID2D1DeviceContext_CreateBitmap(context, (D2D1_SIZE_U){1, 1}, NULL, 0, &props, &tiny)))
++        {
++            ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)tiny);
++            ID2D1Bitmap1_Release(tiny);
++        }
++        ID2D1DeviceContext_Release(context);
++    }
++    IDXGISwapChain_Release(render_target->swapchain);
++    render_target->swapchain = NULL;
++}
++
++static void d2d_hwnd_render_targets_sweep(void)
++{
++    struct d2d_hwnd_render_target *render_target, *gone[64];
++    unsigned int count = 0, i;
++
++    AcquireSRWLockExclusive(&hwnd_targets_lock);
++    LIST_FOR_EACH_ENTRY(render_target, &hwnd_targets, struct d2d_hwnd_render_target, entry)
++    {
++        if (count == ARRAY_SIZE(gone)) break;
++        if (render_target->swapchain && !IsWindow(render_target->hwnd))
++        {
++            ID2D1HwndRenderTarget_AddRef(&render_target->ID2D1HwndRenderTarget_iface);
++            gone[count++] = render_target;
++        }
++    }
++    ReleaseSRWLockExclusive(&hwnd_targets_lock);
++
++    for (i = 0; i < count; ++i)
++    {
++        TRACE("Window %p of render target %p is gone, releasing its swapchain.\n", gone[i]->hwnd, gone[i]);
++        d2d_hwnd_render_target_drop_buffers(gone[i]);
++        ID2D1HwndRenderTarget_Release(&gone[i]->ID2D1HwndRenderTarget_iface);
++    }
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_hwnd_render_target_QueryInterface(ID2D1HwndRenderTarget *iface,
+         REFIID iid, void **out)
+ {
+@@ -81,8 +138,12 @@ static ULONG STDMETHODCALLTYPE d2d_hwnd_render_target_Release(ID2D1HwndRenderTar
+ 
+     if (!refcount)
+     {
++        AcquireSRWLockExclusive(&hwnd_targets_lock);
++        list_remove(&render_target->entry);
++        ReleaseSRWLockExclusive(&hwnd_targets_lock);
+         IUnknown_Release(render_target->dxgi_inner);
+-        IDXGISwapChain_Release(render_target->swapchain);
++        if (render_target->swapchain)
++            IDXGISwapChain_Release(render_target->swapchain);
+         free(render_target);
+     }
+ 
+@@ -686,6 +747,8 @@ static D2D1_WINDOW_STATE STDMETHODCALLTYPE d2d_hwnd_render_target_CheckWindowSta
+ 
+     TRACE("iface %p.\n", iface);
+ 
++    if (!render_target->swapchain)
++        return D2D1_WINDOW_STATE_OCCLUDED;
+     return IDXGISwapChain_Present(render_target->swapchain, render_target->sync_interval, DXGI_PRESENT_TEST) ==
+             DXGI_STATUS_OCCLUDED ? D2D1_WINDOW_STATE_OCCLUDED : D2D1_WINDOW_STATE_NONE;
+ }
+@@ -700,6 +763,9 @@ static HRESULT STDMETHODCALLTYPE d2d_hwnd_render_target_Resize(ID2D1HwndRenderTa
+ 
+     TRACE("iface %p, width %u, height %u.\n", iface, size->width, size->height);
+ 
++    if (!render_target->swapchain)
++        return D2DERR_RECREATE_TARGET;
++
+     ID2D1RenderTarget_QueryInterface(render_target->dxgi_target, &IID_ID2D1DeviceContext, (void **)&context);
+     ID2D1DeviceContext_SetTarget(context, NULL);
+ 
+@@ -949,5 +1015,10 @@ HRESULT d2d_hwnd_render_target_init(struct d2d_hwnd_render_target *render_target
+         return hr;
+     }
+ 
++    d2d_hwnd_render_targets_sweep();
++    AcquireSRWLockExclusive(&hwnd_targets_lock);
++    list_add_tail(&hwnd_targets, &render_target->entry);
++    ReleaseSRWLockExclusive(&hwnd_targets_lock);
++
+     return S_OK;
+ }
