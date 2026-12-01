@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.4 - 2026-12-01
+
+- **Photoshop menus no longer flash black when you move along the menu bar.** Each menu was shown before Photoshop had drawn it, and a new window starts out black. Menus now stay invisible until their first frame is drawn (or for at most 150 ms; set `WINE_POPUP_VEIL=0` to turn this off). Measured on an Intel Iris Xe: 79 of 118 menus flashed black before, none after. Patch 0189, for #64 (please tell us if it helps on your machine).
+
+- **Photoshop no longer freezes with a black canvas after opening documents (NVIDIA).** Vulkan presentation and another thread could wait on each other through the X connection; Photoshop then hung with a black or frozen canvas and a greyed Layers panel. Vulkan windows now use their own X connection. An hour-long loop of document opens ran without a hang (before: a hang after about 250 opens). Patch 0188.
+
+- **After Effects: docked panels no longer leave black boxes over the menu bar, and Help works.** Window handles from a later generation stopped matching, so docked panels kept separate windows that covered the menus (patch 0187). Every Help item said "Unable to display online help"; Help > After Effects Help now opens the page in the browser (patch 0186).
+
+- **Premiere's Production panel follows its folder, and Premiere no longer hangs when its GPU memory is full.** Projects added to a Production folder now appear and Refresh All Projects works (patches 0184 and 0185: folder change notifications, including folders that already existed). A missing C++ runtime function killed a thread when video memory ran out, and Premiere hung (patch 0183).
+
+- **Audition: effect dialogs no longer freeze, Loudness Radar opens, and panels stay drawn after workspace changes.** A DXVK race froze effect dialogs (backport of upstream DXVK 0847af33b7: 207 of 207 dialogs in one session). The Loudness Radar Meter grew to 12 GB of memory and was killed: flipped glyphs came back 65535 times as tall (patch 0181). Panels went black after many workspace changes because closed panels kept their video memory (patch 0182: 278 MB per change before, 182 MB after).
+
 ## 0.6.3 - 2026-11-16
 
 - **Lightroom (desktop, not Classic) starts normally.** Every start showed "(unknown C++ exception)", then "can only init the Organize Module once", and the window stayed blank with raw command names in the menus. Lightroom asks Windows whether an optional feature (haptics) exists; Wine answered "not implemented" instead of yes or no, and Lightroom treated that as fatal. Patch 0180 makes these questions answer. Found and traced in #56, thank you. Test: tests/winrt/apiinfo.c.

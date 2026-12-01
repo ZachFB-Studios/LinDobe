@@ -1,0 +1,141 @@
+server: a subtree directory watch also watches the subdirectories that exist when it starts.
+
+ReadDirectoryChangesW with bWatchSubtree (and FindFirstChangeNotification with a subtree) reported changes
+in the watched folder and in subfolders created after the watch began, but nothing from subfolders that
+already existed: inotify watches one directory each, and the server only added a subfolder when it was
+created later or opened by the program ("Assume it's too expensive to search up the tree"). Found while
+tracing Premiere 2027's Production panel (2026-11-21); any app that watches a project or library tree from
+above misses changes in its existing folders.
+
+When a subtree watch is first armed, the server now adds a watch for each existing subdirectory,
+breadth first (nearest folders first), real directories only (no symlinks, so no loops), at most 16384
+folders per watch so a watch on a large tree stays bounded (the user inotify limit here is 524288). Later
+folders are still added as they are created.
+
+Test: tests/misc/dirwatch.c, checks 3 (subtree + completion port) and 4 (subtree + event), a file
+made in a pre-existing subfolder: FAIL before, PASS after; also on a 9299-folder profile. Photoshop and
+Premiere 2027 start as before (46 s, 18 watches).
+
+diff --git a/server/change.c b/server/change.c
+index 37fa946..95c269e 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -88,6 +88,7 @@ struct dir
+     volatile int   notified; /* SIGIO counter */
+     int            want_data; /* return change data */
+     int            subtree;  /* do we want to watch subdirectories? */
++    int            subtree_walked; /* existing subdirectories added to the watch */
+     struct list    change_records;   /* data for the change */
+     struct list    in_entry; /* entry in the inode dirs list */
+     struct inode  *inode;    /* inode of the associated directory */
+@@ -793,6 +794,89 @@ end:
+     free( path );
+ }
+ 
++/* A subtree watch must see changes in subdirectories that already exist, not only in those created later.
++ * inotify watches one directory each, so add a watch for every existing subdirectory, breadth first (the
++ * nearest folders first) and within a budget, so a watch on a large tree stays bounded. */
++#define SUBTREE_WALK_MAX_DIRS  16384
++
++static void inode_add_subdir_names( struct inode *parent, struct inode ***queue, size_t *count, size_t *alloc,
++                                    int *budget )
++{
++    struct dirent *de;
++    struct inode *child;
++    struct stat st;
++    char *path, *sub, *names = NULL;
++    size_t used = 0, size = 0, off;
++    DIR *d;
++
++    if (!(path = inode_get_path( parent, 0 ))) return;
++    d = opendir( path );
++    free( path );
++    if (!d) return;
++
++    /* collect the names first: adding watches must not interleave with readdir */
++    while ((de = readdir( d )))
++    {
++        size_t len = strlen( de->d_name ) + 1;
++        char *tmp;
++
++        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++#ifdef DT_DIR
++        if (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
++#endif
++        if (used + len > size)
++        {
++            size = (size * 2 > used + len + 256) ? size * 2 : used + len + 256;
++            if (!(tmp = realloc( names, size ))) break;
++            names = tmp;
++        }
++        memcpy( names + used, de->d_name, len );
++        used += len;
++    }
++    closedir( d );
++
++    for (off = 0; off < used && *budget > 0; off += strlen( names + off ) + 1)
++    {
++        const char *name = names + off;
++
++        if (!(sub = inode_get_path( parent, strlen( name ) ))) break;
++        strcat( sub, name );
++        /* real directories only: a symlink could lead back up the tree */
++        if (lstat( sub, &st ) || !S_ISDIR( st.st_mode ))
++        {
++            free( sub );
++            continue;
++        }
++        free( sub );
++        (*budget)--;
++        inode_check_dir( parent, name );
++        if (!(child = inode_from_name( parent, name )) || child->wd == -1) continue;
++        if (*count == *alloc)
++        {
++            struct inode **tmp;
++            size_t n = *alloc ? *alloc * 2 : 64;
++
++            if (!(tmp = realloc( *queue, n * sizeof(**queue) ))) break;
++            *queue = tmp;
++            *alloc = n;
++        }
++        (*queue)[(*count)++] = child;
++    }
++    free( names );
++}
++
++static void inode_add_subdirs( struct inode *top )
++{
++    struct inode **queue = NULL;
++    size_t head = 0, count = 0, alloc = 0;
++    int budget = SUBTREE_WALK_MAX_DIRS;
++
++    inode_add_subdir_names( top, &queue, &count, &alloc, &budget );
++    while (head < count && budget > 0)
++        inode_add_subdir_names( queue[head++], &queue, &count, &alloc, &budget );
++    free( queue );
++}
++
+ static int prepend( char **path, const char *segment )
+ {
+     int extra;
+@@ -1001,6 +1085,12 @@ static int inotify_adjust_changes( struct dir *dir )
+ 
+     inode_set_wd( inode, wd );
+ 
++    if (dir->subtree && !dir->subtree_walked)
++    {
++        dir->subtree_walked = 1;
++        inode_add_subdirs( inode );
++    }
++
+     return 1;
+ }
+ 
+@@ -1132,6 +1222,7 @@ struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode )
+     dir->filter = 0;
+     dir->notified = 0;
+     dir->want_data = 0;
++    dir->subtree_walked = 0;
+     dir->inode = NULL;
+     grab_object( fd );
+     dir->fd = fd;

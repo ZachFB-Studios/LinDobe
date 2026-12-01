@@ -1,0 +1,178 @@
+From: le-birnes
+Subject: [PATCH] winex11: Veil unmanaged popups until their first frame.
+
+A menu or other unmanaged window is mapped before the application has drawn it, and its new X pixmap
+starts out black. Moving along Photoshop's menu bar flashed each menu black for 10 to 60 ms (public
+#64; longest on a slow iGPU under memory pressure). Map such windows with _NET_WM_WINDOW_OPACITY 0 and
+lift it in the surface flush that puts their first frame, or after WINE_POPUP_VEIL ms (default 150,
+0 turns it off). Layered, alpha, embedded and client-surface (GL/Vulkan) windows are left alone.
+
+Measured (a script gliding the real pointer across the menu bar, Photoshop 2027 on the Iris Xe, 2 cores, 4 GB): 79 of 118 menus seen
+black before (up to 62 ms), 0 of 119 after; menus show at p50 0 ms, p90 8 ms, max 84 ms after the map.
+---
+diff --color -ru a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+--- a/dlls/winex11.drv/bitblt.c	2026-11-29 20:28:06.039365684 -0300
++++ b/dlls/winex11.drv/bitblt.c	2026-11-29 20:28:06.028593965 -0300
+@@ -1878,6 +1878,7 @@
+         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
+                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+                    dirty->right - dirty->left, dirty->bottom - dirty->top );
++    unveil_window( surface->window, FALSE );   /* its first frame is there: show it (window.c, popup veil) */
+ 
+     XFlush( gdi_display );
+ 
+diff --color -ru a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+--- a/dlls/winex11.drv/event.c	2026-11-29 20:28:06.039459392 -0300
++++ b/dlls/winex11.drv/event.c	2026-11-29 20:28:06.029357323 -0300
+@@ -382,6 +382,7 @@
+         free_event_data( &event );
+     }
+ 
++    unveil_expired_windows();
+     XFlush( gdi_display );
+     if (count) TRACE( "processed %d events\n", count );
+     NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT, &input, 0 ); /* flush win32u accumulated motion */
+diff --color -ru a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c	2026-11-29 20:28:06.026034207 -0300
++++ b/dlls/winex11.drv/window.c	2026-11-29 20:28:06.027769425 -0300
+@@ -689,6 +689,94 @@
+ 
+ 
+ /***********************************************************************
++ *              popup veil
++ *
++ * An unmanaged window (a menu, a combo list) is mapped before the application has drawn it, and its new X
++ * pixmap starts out black: moving along Photoshop's menu bar flashes each menu black for 10 to 60 ms before
++ * its first frame (public #64; longest on a slow iGPU under memory pressure). Windows never shows a window
++ * without content. So map such a window fully transparent (_NET_WM_WINDOW_OPACITY 0, which KWin and other
++ * compositors honour for override-redirect windows too) and make it opaque with its first frame, in the
++ * surface flush; after WINE_POPUP_VEIL ms (default 150, 0 turns this off) it is made opaque in any case.
++ */
++#define MAX_VEILS 16
++static pthread_mutex_t veil_mutex = PTHREAD_MUTEX_INITIALIZER;
++static Window veil_win[MAX_VEILS];
++static UINT veil_time[MAX_VEILS];
++static LONG veil_count;
++
++static int veil_delay(void)
++{
++    static int delay = -1;
++    if (delay < 0)
++    {
++        const char *s = getenv( "WINE_POPUP_VEIL" );
++        delay = s ? max( atoi( s ), 0 ) : 150;
++    }
++    return delay;
++}
++
++static void veil_window( struct x11drv_win_data *data )
++{
++    unsigned long opacity = 0;
++    int i, free = -1;
++
++    if (!veil_delay() || data->managed || data->embedded || data->layered || data->use_alpha ||
++        data->client_window || !data->whole_window) return;
++    pthread_mutex_lock( &veil_mutex );
++    for (i = 0; i < MAX_VEILS; i++)
++    {
++        if (veil_win[i] == data->whole_window) { free = i; break; }
++        if (!veil_win[i] && free < 0) free = i;
++    }
++    if (free >= 0)
++    {
++        if (veil_win[free] != data->whole_window) veil_count++;
++        veil_win[free] = data->whole_window;
++        veil_time[free] = NtGetTickCount();
++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_WINDOW_OPACITY),
++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&opacity, 1 );
++        TRACE( "veiled %p/%lx\n", data->hwnd, data->whole_window );
++    }
++    pthread_mutex_unlock( &veil_mutex );
++}
++
++/* forget = the X window is going away: no request to it */
++static void unveil_slot( int i, BOOL forget )
++{
++    if (!forget) XDeleteProperty( gdi_display, veil_win[i], x11drv_atom(_NET_WM_WINDOW_OPACITY) );
++    veil_win[i] = 0;
++    veil_count--;
++}
++
++void unveil_window( Window win, BOOL forget )
++{
++    int i;
++
++    if (!ReadNoFence( &veil_count )) return;
++    pthread_mutex_lock( &veil_mutex );
++    for (i = 0; i < MAX_VEILS; i++) if (veil_win[i] == win) unveil_slot( i, forget );
++    pthread_mutex_unlock( &veil_mutex );
++}
++
++void unveil_expired_windows(void)
++{
++    UINT now;
++    int i;
++
++    if (!ReadNoFence( &veil_count )) return;
++    now = NtGetTickCount();
++    pthread_mutex_lock( &veil_mutex );
++    for (i = 0; i < MAX_VEILS; i++)
++        if (veil_win[i] && now - veil_time[i] >= veil_delay())
++        {
++            TRACE( "veil of %lx expired\n", veil_win[i] );
++            unveil_slot( i, FALSE );
++        }
++    pthread_mutex_unlock( &veil_mutex );
++}
++
++
++/***********************************************************************
+  *              sync_window_text
+  */
+ static void sync_window_text( Display *display, Window win, const WCHAR *text )
+@@ -1656,12 +1744,22 @@
+     case MAKELONG(WithdrawnState, NormalState):
+     case MAKELONG(IconicState, NormalState):
+         if (data->embedded) set_xembed_flags( data, XEMBED_MAPPED );
+-        else XMapWindow( data->display, data->whole_window );
++        else
++        {
++            if (!data->managed && old_state == WithdrawnState) veil_window( data );
++            XMapWindow( data->display, data->whole_window );
++            /* the first frame goes out on gdi_display: send the veil before it can be lifted */
++            if (!data->managed && ReadNoFence( &veil_count )) XFlush( data->display );
++        }
+         break;
+     case MAKELONG(NormalState, WithdrawnState):
+     case MAKELONG(IconicState, WithdrawnState):
+         if (data->embedded) set_xembed_flags( data, 0 );
+-        else if (!data->managed) XUnmapWindow( data->display, data->whole_window );
++        else if (!data->managed)
++        {
++            unveil_window( data->whole_window, FALSE );
++            XUnmapWindow( data->display, data->whole_window );
++        }
+         else XWithdrawWindow( data->display, data->whole_window, data->vis.screen );
+         break;
+     case MAKELONG(NormalState, IconicState):
+@@ -2535,6 +2633,7 @@
+         if (!already_destroyed) detach_client_window( data, data->client_window );
+         else if (data->client_window) client_window_events_disable( data, data->client_window );
+         XDeleteContext( data->display, data->whole_window, winContext );
++        unveil_window( data->whole_window, TRUE );
+         if (!already_destroyed)
+         {
+             XSync( gdi_display, False ); /* make sure XReparentWindow requests have completed before destroying whole_window */
+diff --color -ru a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h	2026-11-29 20:28:06.039508522 -0300
++++ b/dlls/winex11.drv/x11drv.h	2026-11-29 20:28:06.030084618 -0300
+@@ -677,6 +677,9 @@
+ };
+ 
+ /* x11drv private window data */
++extern void unveil_window( Window win, BOOL forget );
++extern void unveil_expired_windows(void);
++
+ struct x11drv_win_data
+ {
+     Display    *display;        /* display connection for the thread owning the window */
