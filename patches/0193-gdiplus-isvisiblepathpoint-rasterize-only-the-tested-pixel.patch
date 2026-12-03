@@ -1,0 +1,49 @@
+From: ZachFB-Studios
+Subject: [PATCH] gdiplus: Only build the tested pixel in GdipIsVisiblePathPoint.
+
+GdipIsVisiblePathPoint (also reached from GdipIsVisiblePoint and GdipIsVisibleRegionPoint on path regions)
+built the whole path as an HRGN to test one point. Build only the 1x1 pixel around it; PtInRegion is a plain
+containment test, so the answer is the same.
+Test: tests/gdiplus/isvisible.c.
+---
+diff --git a/dlls/gdiplus/graphicspath.c b/dlls/gdiplus/graphicspath.c
+index 33128f9..b81ef9f 100644
+--- a/dlls/gdiplus/graphicspath.c
++++ b/dlls/gdiplus/graphicspath.c
+@@ -1884,20 +1884,34 @@ GpStatus WINGDIPAPI GdipIsVisiblePathPoint(GpPath* path, REAL x, REAL y, GpGraph
+     GpRegion *region;
+     HRGN hrgn;
+     GpStatus status;
++    INT px, py;
++    RECT bounds;
+ 
+     if(!path || !result) return InvalidParameter;
+ 
++    px = gdip_round(x);
++    py = gdip_round(y);
++
++    if (path->pathdata.Count <= 1)
++    {
++        /* GdipGetRegionHRgn() gives an empty region */
++        *result = FALSE;
++        return Ok;
++    }
++
+     status = GdipCreateRegionPath(path, &region);
+     if(status != Ok)
+         return status;
+ 
+-    status = GdipGetRegionHRgn(region, NULL, &hrgn);
++    /* only the tested pixel matters: rasterize that one scanline span */
++    SetRect(&bounds, px, py, px + 1, py + 1);
++    status = get_region_hrgn(&region->node, &bounds, &hrgn);
+     if(status != Ok){
+         GdipDeleteRegion(region);
+         return status;
+     }
+ 
+-    *result = PtInRegion(hrgn, gdip_round(x), gdip_round(y));
++    *result = PtInRegion(hrgn, px, py);
+ 
+     DeleteObject(hrgn);
+     GdipDeleteRegion(region);

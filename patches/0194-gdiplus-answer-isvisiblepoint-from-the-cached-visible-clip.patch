@@ -1,0 +1,116 @@
+From: ZachFB-Studios
+Subject: [PATCH] gdiplus: Answer GdipIsVisiblePoint from the cached visible clip.
+
+GdipIsVisiblePoint built a region from the visible clip and, for a path clip, rasterized the path for every
+point (14 us per test on an ellipse clip). Use the HRGN that 0192 keeps on the graphics (moved into
+get_visible_clip_hrgn(), shared with GdipIsVisibleRect) and test the point, rounded as
+GdipIsVisibleRegionPoint does, with PtInRegion: 0.11 us. Metafile graphics keep the old path.
+The point is tested in device space, as the cached clip is. The old path passed the device point together
+with the graphics to GdipIsVisibleRegionPoint, which applied the world transform to it a second time; with a
+world transform set, the answers are now closer to Windows (tests/gdiplus/isvisible.c pass 2: 13289 visible
+on Windows 10, 13256 before, 13276 now; identical in every other pass).
+Test: tests/gdiplus/isvisible.c, tests/gdiplus/isvisible-timing.c.
+---
+diff --git a/dlls/gdiplus/graphics.c b/dlls/gdiplus/graphics.c
+index ab65f39..a67374f 100644
+--- a/dlls/gdiplus/graphics.c
++++ b/dlls/gdiplus/graphics.c
+@@ -5925,6 +5925,42 @@ GpStatus WINGDIPAPI GdipIsClipEmpty(GpGraphics *graphics, BOOL *res)
+     return GdipIsEmptyRegion(graphics->clip, graphics, res);
+ }
+ 
++/* Callers cull every item they paint with GdipIsVisibleRect/Point, so keep
++ * the visible clip (graphics bounds AND clip, device space) as an HRGN until
++ * the clip or the graphics bounds change. NULL means an infinite region. */
++static GpStatus get_visible_clip_hrgn(GpGraphics *graphics)
++{
++    GpRectF bounds;
++    GpRegion *rgn;
++    HRGN hrgn = NULL;
++    GpStatus stat;
++
++    if ((stat = get_graphics_bounds(graphics, &bounds)) != Ok)
++        return stat;
++
++    if (graphics->visible_clip_valid &&
++        !memcmp(&bounds, &graphics->visible_clip_bounds, sizeof(bounds)))
++        return Ok;
++
++    if (graphics->visible_clip_hrgn)
++        DeleteObject(graphics->visible_clip_hrgn);
++    graphics->visible_clip_hrgn = NULL;
++    graphics->visible_clip_valid = FALSE;
++
++    if ((stat = GdipCreateRegion(&rgn)) != Ok)
++        return stat;
++    if ((stat = get_visible_clip_region(graphics, rgn)) == Ok)
++        stat = GdipGetRegionHRgn(rgn, NULL, &hrgn);
++    GdipDeleteRegion(rgn);
++    if (stat != Ok)
++        return stat;
++
++    graphics->visible_clip_hrgn = hrgn;
++    graphics->visible_clip_bounds = bounds;
++    graphics->visible_clip_valid = TRUE;
++    return Ok;
++}
++
+ GpStatus WINGDIPAPI GdipIsVisiblePoint(GpGraphics *graphics, REAL x, REAL y, BOOL *result)
+ {
+     GpStatus stat;
+@@ -5945,6 +5981,16 @@ GpStatus WINGDIPAPI GdipIsVisiblePoint(GpGraphics *graphics, REAL x, REAL y, BOO
+                    CoordinateSpaceWorld, &pt, 1)) != Ok)
+         return stat;
+ 
++    if (!is_metafile_graphics(graphics))
++    {
++        /* the point is rounded as GdipIsVisibleRegionPoint() does */
++        if ((stat = get_visible_clip_hrgn(graphics)) != Ok)
++            return stat;
++        *result = graphics->visible_clip_hrgn ?
++            PtInRegion(graphics->visible_clip_hrgn, gdip_round(pt.X), gdip_round(pt.Y)) : TRUE;
++        return Ok;
++    }
++
+     if((stat = GdipCreateRegion(&rgn)) != Ok)
+         return stat;
+ 
+@@ -5991,37 +6037,11 @@ GpStatus WINGDIPAPI GdipIsVisibleRect(GpGraphics *graphics, REAL x, REAL y, REAL
+ 
+     if (!is_metafile_graphics(graphics))
+     {
+-        GpRectF bounds;
+         RECT rect;
+ 
+-        /* Callers cull every item they paint with this, so keep the visible
+-         * clip as an HRGN until the clip or the graphics bounds change. */
+-        if ((stat = get_graphics_bounds(graphics, &bounds)) != Ok)
++        if ((stat = get_visible_clip_hrgn(graphics)) != Ok)
+             return stat;
+ 
+-        if (!graphics->visible_clip_valid ||
+-            memcmp(&bounds, &graphics->visible_clip_bounds, sizeof(bounds)))
+-        {
+-            HRGN hrgn = NULL;
+-
+-            if (graphics->visible_clip_hrgn)
+-                DeleteObject(graphics->visible_clip_hrgn);
+-            graphics->visible_clip_hrgn = NULL;
+-            graphics->visible_clip_valid = FALSE;
+-
+-            if ((stat = GdipCreateRegion(&rgn)) != Ok)
+-                return stat;
+-            if ((stat = get_visible_clip_region(graphics, rgn)) == Ok)
+-                stat = GdipGetRegionHRgn(rgn, NULL, &hrgn);
+-            GdipDeleteRegion(rgn);
+-            if (stat != Ok)
+-                return stat;
+-
+-            graphics->visible_clip_hrgn = hrgn;
+-            graphics->visible_clip_bounds = bounds;
+-            graphics->visible_clip_valid = TRUE;
+-        }
+-
+         /* same rounding as GdipIsVisibleRegionRect(); as Windows, a rect that
+          * rounds to zero width or height is never visible */
+         SetRect(&rect, ceilr(pts[0].X), ceilr(pts[0].Y),

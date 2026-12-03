@@ -147,5 +147,10 @@ to WineHQ; help with that is very welcome.
 | 0187 | win32u | Full window handles are sign-extended, as the server's: After Effects 2027's docked panels no longer keep top-level X windows (black boxes over the menu bar) |
 | 0188 | winex11 | Vulkan surfaces use their own X connection: no deadlock between NVIDIA's present and an Xlib call on the shared display (Photoshop 2027 black or frozen canvas after document opens) |
 | 0189 | winex11 | Unmanaged popups are mapped transparent and shown with their first frame (at most `WINE_POPUP_VEIL` ms, default 150, 0 off): no black flash moving along Photoshop's menu bar (#64) |
+| 0190 | gdiplus | A visibility test with a rect that rounds to zero width or height answers FALSE, as Windows does (Illustrator culls with ~0.98 px rects; they built the whole clip as an HRGN each): Illustrator 2026's UI thread no longer sits at 100% with a large document open. Test: tests/gdiplus/isvisible.c (checked on Windows 10) |
+| 0191 | gdiplus | Edge lists are sorted by scanline buckets instead of qsort: path regions build 3-5x faster |
+| 0192 | gdiplus | GdipIsVisibleRect keeps the visible clip's HRGN until the clip or graphics bounds change. Test: tests/gdiplus/isvisible.c |
+| 0193 | gdiplus | GdipIsVisiblePathPoint builds only the tested pixel. Test: tests/gdiplus/isvisible.c |
+| 0194 | gdiplus | GdipIsVisiblePoint answers from the cached visible clip (14 -> 0.11 us on a path clip) and tests the point in device space once, not with the world transform applied twice. Test: tests/gdiplus/isvisible.c |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

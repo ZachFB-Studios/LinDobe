@@ -1,0 +1,128 @@
+From: ZachFB-Studios
+Subject: [PATCH] gdiplus: Cache the visible clip HRGN for GdipIsVisibleRect.
+
+Repeated visibility tests against one clip rebuilt the clip's HRGN each time. Keep it on the GpGraphics
+and test with one RectInRegion; a rect that rounds to zero width or height answers FALSE first, as on
+Windows (see 0190). Every clip change drops it (Set/Reset/Intersect/TranslateClip, SetClipHrgn,
+SetClipRegion, SetClipPath, restore_container, DeleteGraphics, and metafile playback clip updates, which
+changed the clip without invalidating), and so does a change of the graphics bounds. The clip is kept in
+device space and the rect is transformed before the lookup, so world and page transform changes can't make
+it stale; metafile graphics don't use the cache.
+Test: tests/gdiplus/isvisible.c (TranslateClip, world transform, SetClipRect Replace, ResetClip passes).
+---
+diff --git a/dlls/gdiplus/gdiplus_private.h b/dlls/gdiplus/gdiplus_private.h
+index c6e59b0..f80be4d 100644
+--- a/dlls/gdiplus/gdiplus_private.h
++++ b/dlls/gdiplus/gdiplus_private.h
+@@ -81,6 +81,7 @@ extern REAL units_scale(GpUnit from, GpUnit to, REAL dpi, BOOL printer_display);
+ extern GpStatus gdi_dc_acquire(GpGraphics *graphics, HDC *hdc);
+ extern void gdi_dc_release(GpGraphics *graphics, HDC hdc);
+ extern GpStatus gdi_transform_acquire(GpGraphics *graphics);
++extern void invalidate_clip(GpGraphics *graphics);
+ extern GpStatus gdi_transform_release(GpGraphics *graphics);
+ extern GpStatus get_graphics_transform(GpGraphics *graphics, GpCoordinateSpace dst_space,
+         GpCoordinateSpace src_space, GpMatrix *matrix);
+@@ -295,6 +296,9 @@ struct GpGraphics{
+     GpRegion *clip; /* in device coords */
+     HRGN clip_hrgn; /* in device coords, cached */
+     RECT clip_hrgn_bounds; /* device bounds at the time clip_hrgn was created */
++    HRGN visible_clip_hrgn; /* graphics bounds AND clip, cached for visibility tests */
++    GpRectF visible_clip_bounds; /* graphics bounds visible_clip_hrgn was built for */
++    BOOL visible_clip_valid;
+     UINT textcontrast; /* not used yet. get/set only */
+     struct list containers;
+     GraphicsContainer contid; /* last-issued container ID */
+diff --git a/dlls/gdiplus/graphics.c b/dlls/gdiplus/graphics.c
+index a041818..ab65f39 100644
+--- a/dlls/gdiplus/graphics.c
++++ b/dlls/gdiplus/graphics.c
+@@ -459,7 +459,7 @@ static GpStatus get_graphics_device_bounds(GpGraphics* graphics, GpRectF* rect)
+     return stat;
+ }
+ 
+-static void invalidate_clip(GpGraphics *graphics)
++void invalidate_clip(GpGraphics *graphics)
+ {
+     if (graphics->clip_hrgn)
+     {
+@@ -467,6 +467,13 @@ static void invalidate_clip(GpGraphics *graphics)
+         graphics->clip_hrgn = NULL;
+     }
+     SetRect(&graphics->clip_hrgn_bounds, 0, 0, -1, -1);
++
++    if (graphics->visible_clip_hrgn)
++    {
++        DeleteObject(graphics->visible_clip_hrgn);
++        graphics->visible_clip_hrgn = NULL;
++    }
++    graphics->visible_clip_valid = FALSE;
+ }
+ 
+ static GpStatus update_clip_hrgn(GpGraphics *graphics)
+@@ -5982,6 +5989,54 @@ GpStatus WINGDIPAPI GdipIsVisibleRect(GpGraphics *graphics, REAL x, REAL y, REAL
+     pts[1].X -= pts[0].X;
+     pts[1].Y -= pts[0].Y;
+ 
++    if (!is_metafile_graphics(graphics))
++    {
++        GpRectF bounds;
++        RECT rect;
++
++        /* Callers cull every item they paint with this, so keep the visible
++         * clip as an HRGN until the clip or the graphics bounds change. */
++        if ((stat = get_graphics_bounds(graphics, &bounds)) != Ok)
++            return stat;
++
++        if (!graphics->visible_clip_valid ||
++            memcmp(&bounds, &graphics->visible_clip_bounds, sizeof(bounds)))
++        {
++            HRGN hrgn = NULL;
++
++            if (graphics->visible_clip_hrgn)
++                DeleteObject(graphics->visible_clip_hrgn);
++            graphics->visible_clip_hrgn = NULL;
++            graphics->visible_clip_valid = FALSE;
++
++            if ((stat = GdipCreateRegion(&rgn)) != Ok)
++                return stat;
++            if ((stat = get_visible_clip_region(graphics, rgn)) == Ok)
++                stat = GdipGetRegionHRgn(rgn, NULL, &hrgn);
++            GdipDeleteRegion(rgn);
++            if (stat != Ok)
++                return stat;
++
++            graphics->visible_clip_hrgn = hrgn;
++            graphics->visible_clip_bounds = bounds;
++            graphics->visible_clip_valid = TRUE;
++        }
++
++        /* same rounding as GdipIsVisibleRegionRect(); as Windows, a rect that
++         * rounds to zero width or height is never visible */
++        SetRect(&rect, ceilr(pts[0].X), ceilr(pts[0].Y),
++                ceilr(pts[0].X + pts[1].X), ceilr(pts[0].Y + pts[1].Y));
++        if (rect.left == rect.right || rect.top == rect.bottom)
++        {
++            *result = FALSE;
++            return Ok;
++        }
++
++        /* NULL means an infinite region */
++        *result = graphics->visible_clip_hrgn ? RectInRegion(graphics->visible_clip_hrgn, &rect) : TRUE;
++        return Ok;
++    }
++
+     if((stat = GdipCreateRegion(&rgn)) != Ok)
+         return stat;
+ 
+diff --git a/dlls/gdiplus/metafile.c b/dlls/gdiplus/metafile.c
+index cc8a2a3..c4c4f50 100644
+--- a/dlls/gdiplus/metafile.c
++++ b/dlls/gdiplus/metafile.c
+@@ -1825,6 +1825,7 @@ static void METAFILE_PlaybackReleaseDC(GpMetafile *metafile)
+ static GpStatus METAFILE_PlaybackUpdateClip(GpMetafile *metafile)
+ {
+     GpStatus stat;
++    invalidate_clip(metafile->playback_graphics);
+     stat = GdipCombineRegionRegion(metafile->playback_graphics->clip, metafile->base_clip, CombineModeReplace);
+     if (stat == Ok)
+         stat = GdipCombineRegionRegion(metafile->playback_graphics->clip, metafile->clip, CombineModeIntersect);

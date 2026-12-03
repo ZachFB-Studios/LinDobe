@@ -1,0 +1,71 @@
+From: ZachFB-Studios
+Subject: [PATCH] gdiplus: A rect that rounds to zero width or height is never visible.
+
+0114 builds only the tested part of the region, but fell back to building the whole region when the
+rect, rounded to whole pixels (ceil of each edge), is empty. Illustrator 2026 culls with rects about 0.98 px
+high: whenever ceil(y) == ceil(y + h) every such test turned the whole visible clip path into an HRGN
+(3420 edges sorted, ExtCreateRegion on ~1700 one-row rects) and its UI thread sat at 100%.
+Windows answers FALSE for such a rect, whatever the region (also with no clip), without building anything
+(tests/gdiplus/isvisible.c on Windows 10 21H2: every zero-width, zero-height and rounded-empty rect is not
+visible; Wine said TRUE for most). Do the same. Also answer at once for an empty region, and for an infinite
+region answer TRUE when the rect misses the bounding box of what it excludes.
+Test: tests/gdiplus/isvisible.c.
+---
+diff --git a/dlls/gdiplus/region.c b/dlls/gdiplus/region.c
+index e98457a..c755c38 100644
+--- a/dlls/gdiplus/region.c
++++ b/dlls/gdiplus/region.c
+@@ -1600,22 +1600,47 @@ GpStatus WINGDIPAPI GdipIsVisibleRegionRect(GpRegion* region, REAL x, REAL y, RE
+     SetRect(&bounds, min(rect.left, rect.right), min(rect.top, rect.bottom),
+             max(rect.left, rect.right), max(rect.top, rect.bottom));
+ 
++    /* As Windows: a rect that rounds to zero width or height is never visible,
++     * whatever the region (also an infinite one). Illustrator culls with rects
++     * about 0.98 px high; these used to build the whole region as an HRGN. */
++    if (IsRectEmpty(&bounds))
++    {
++        *res = FALSE;
++        return Ok;
++    }
++
+     get_region_bounding_box(&region->node, &min_x, &min_y, &max_x, &max_y, &empty, &infinite);
+ 
+-    if (empty || infinite || IsRectEmpty(&bounds))
++    if (empty)
+     {
+-        if((stat = GdipGetRegionHRgn(region, NULL, &hrgn)) != Ok)
+-            return stat;
++        /* GdipGetRegionHRgn() gives NULL (infinite) or an empty region here */
++        *res = infinite;
++        return Ok;
+     }
+     else
+     {
+         RECT box = { floorf(min_x), floorf(min_y), ceilf(max_x) + 1, ceilf(max_y) + 1 };
+ 
+-        if (!IntersectRect(&bounds, &bounds, &box))
++        if (!infinite)
+         {
+-            *res = FALSE;
+-            return Ok;
++            if (!IntersectRect(&bounds, &bounds, &box))
++            {
++                *res = FALSE;
++                return Ok;
++            }
+         }
++        else
++        {
++            RECT tmp;
++
++            /* box encloses every point that is NOT in the region */
++            if (!IntersectRect(&tmp, &bounds, &box))
++            {
++                *res = TRUE;
++                return Ok;
++            }
++        }
++
+         if((stat = get_region_hrgn(&region->node, &bounds, &hrgn)) != Ok)
+             return stat;
+     }
