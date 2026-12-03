@@ -31,6 +31,8 @@ photoshop_wintab() {  # Photoshop reads a pen through WinTab (pressure) only wit
   done
 }
 cmd="${1:-}"; [ $# -gt 0 ] && shift
+# Flatpak: run every Wine command of a prefix in one sandbox (forwards to it, or becomes it).
+source "$ADOBEWINE_SRC/bin/sandbox-host.sh"
 case "$cmd" in
   run)         exe="$1"; shift ;;
   setup)       exec "$ADOBEWINE_SRC/scripts/setup-prefix.sh" "$@" ;;
