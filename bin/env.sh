@@ -36,6 +36,13 @@ if [ "${ADOBEWINE_NVIDIA_OFFLOAD:-auto}" = 1 ] || { [ "${ADOBEWINE_NVIDIA_OFFLOA
   export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
 fi
 [ -e /proc/driver/nvidia/version ] && export DXVK_ENABLE_NVAPI=1
+# Flatpak: the Vulkan loader finds every driver twice, in /usr/share/vulkan/icd.d and in the GL extension folder
+# (both are links to the same files), so Wine registered each GPU twice under new LUIDs. CUDA then matched a different
+# copy than Direct3D, and After Effects refused Advanced 3D (#69). Read the drivers from the GL folder only.
+if [ -e /.flatpak-info ] && [ -z "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}" ] &&
+   [ -d /usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d ]; then
+  export VK_DRIVER_FILES=/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d
+fi
 # AMD's OpenCL rejects some of Premiere's kernels without this, and those clips scrub black (#15). Only AMD's driver reads it.
 export AMD_OCL_BUILD_OPTIONS_APPEND="${AMD_OCL_BUILD_OPTIONS_APPEND--Wf,-Wno-error=incompatible-pointer-types}"
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **After Effects Advanced 3D works in the Flatpak on NVIDIA.** Inside the Flatpak the Vulkan loader found every graphics driver twice, so Wine registered each GPU twice under new IDs (LUIDs). CUDA then picked a different copy of the NVIDIA GPU than Direct3D, and After Effects said Advanced 3D is not supported by the current hardware (#69). The launcher now reads the Vulkan drivers from one folder only (unless you set `VK_DRIVER_FILES` yourself). Tested on an RTX 4070 with a prefix that already had the duplicates: CUDA and Direct3D agree again, and Advanced 3D can be selected.
+
 - **`adobewine off` really stops Wine in the Flatpak.** Each `adobewine` command runs in its own sandbox, and from a second sandbox `wineserver -k` could not see the running Wine server, so it silently did nothing while `off` still said everything had stopped. The next launch then started a second Wine on the same prefix and hung (#63). `off` now asks the server itself to end every process (`wineboot --kill --shutdown`), waits until the server has really left, and says so if it has not. Tested from a second sandbox with Acrobat open: stopped in 6 s, and Acrobat started again cleanly.
 
 ## 0.6.4 - 2026-12-01
