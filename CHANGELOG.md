@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`adobewine off` really stops Wine in the Flatpak.** Each `adobewine` command runs in its own sandbox, and from a second sandbox `wineserver -k` could not see the running Wine server, so it silently did nothing while `off` still said everything had stopped. The next launch then started a second Wine on the same prefix and hung (#63). `off` now asks the server itself to end every process (`wineboot --kill --shutdown`), waits until the server has really left, and says so if it has not. Tested from a second sandbox with Acrobat open: stopped in 6 s, and Acrobat started again cleanly.
+
 ## 0.6.4 - 2026-12-01
 
 - **Photoshop menus no longer flash black when you move along the menu bar.** Each menu was shown before Photoshop had drawn it, and a new window starts out black. Menus now stay invisible until their first frame is drawn (or for at most 150 ms; set `WINE_POPUP_VEIL=0` to turn this off). Measured on an Intel Iris Xe: 79 of 118 menus flashed black before, none after. Patch 0189, for #64 (please tell us if it helps on your machine).

@@ -57,7 +57,32 @@ case "$cmd" in
         echo "An Adobe app is still open (maybe asking to save). Close it, or run: adobewine off --force"; exit 1
       fi
     fi
-    wineserver -k; echo "All LinDobe processes stopped."; exit 0 ;;
+    # `wineserver -k` signals the server process whose pid the lock file's owner reports. In the Flatpak every
+    # `flatpak run` is a new sandbox with its own pid namespace, so from another sandbox that pid reads as 0 and
+    # -k silently does nothing (#63): the old Wine kept running and the next launch started a second one.
+    # wineboot has the server itself end every process, which works from any sandbox; -k is kept for the rest.
+    wineboot --kill --shutdown >/dev/null 2>&1
+    wineserver -k 2>/dev/null
+    # the server leaves once its last process is gone: wait until it releases the prefix's lock
+    lock="/tmp/.wine-$(id -u)/$(stat -c 'server-%d-%i' "$WINEPREFIX" 2>/dev/null | awk -F- '{printf "server-%x-%x", $2, $3}')/lock"
+    server_running() {
+      [ -e "$lock" ] || return 1
+      command -v python3 >/dev/null || return 1   # no way to ask; trust wineserver -k as before
+      python3 - "$lock" <<'PY'
+import fcntl, os, struct, sys
+try: fd = os.open(sys.argv[1], os.O_RDWR)
+except OSError: sys.exit(1)
+fl = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack('hhqqi4x', fcntl.F_WRLCK, 0, 0, 1, 0))
+sys.exit(0 if struct.unpack('hhqqi4x', fl)[0] == fcntl.F_WRLCK else 1)
+PY
+    }
+    for _ in $(seq 40); do server_running || break; sleep 0.5; done
+    if server_running; then
+      if [ -n "${FLATPAK_ID:-}" ]; then echo "Wine is still running in this prefix. Stop it with: flatpak kill $FLATPAK_ID"
+      else echo "Wine is still running in this prefix. Stop it with: wineserver -k"; fi
+      exit 1
+    fi
+    echo "All LinDobe processes stopped."; exit 0 ;;
   fix-signin)
     # Adobe's licensing window comes in two flavours; the Chromium one does not draw under
     # Wine, the Internet Explorer engine one does. Renaming the Chromium helper makes Adobe's
