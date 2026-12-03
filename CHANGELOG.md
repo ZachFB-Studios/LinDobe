@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 - 2026-12-03
 
 - **Flatpak: all apps of a prefix now run in one sandbox.** Every menu entry and every `adobewine` command started a new Flatpak sandbox, but they all shared one Wine server, and Wine addresses its threads by process numbers that differ from sandbox to sandbox. Opening an app while another sandbox ran Wine could stop that Wine server or leave it stuck: After Effects started a second time hung, and other apps froze (#63). The first sandbox that starts Wine now hosts the prefix; later commands (apps, `run`, `winecfg`, `regedit`, `off`) are handed to it and their output and exit code come back. Tested: After Effects closed and started again from a new sandbox opens in 12 s (before: Wine stopped and it hung); Notepad started from a second sandbox runs beside Acrobat; `off` from a third sandbox stops everything in 2 s.
 
 - **After Effects Advanced 3D works in the Flatpak on NVIDIA.** Inside the Flatpak the Vulkan loader found every graphics driver twice, so Wine registered each GPU twice under new IDs (LUIDs). CUDA then picked a different copy of the NVIDIA GPU than Direct3D, and After Effects said Advanced 3D is not supported by the current hardware (#69). The launcher now reads the Vulkan drivers from one folder only (unless you set `VK_DRIVER_FILES` yourself). Tested on an RTX 4070 with a prefix that already had the duplicates: CUDA and Direct3D agree again, and Advanced 3D can be selected.
 
 - **`adobewine off` really stops Wine in the Flatpak, and no longer hangs.** Each `adobewine` command runs in its own sandbox, and from a second sandbox `wineserver -k` could not reach the running Wine server, so `off` did nothing while saying everything had stopped; the next launch then started a second Wine on the same prefix (#63). Patch 0195 lets `wineserver -k` reach the server from any sandbox, and `off` now uses it. When Wine is stuck (for example after an app's exit took Wine's services down), `off` used to wait for minutes; every Wine command it runs now has a time limit, and if Wine does not answer it is stopped at once. `off` checks that Wine has really gone and says so if it has not.
+
+- **Illustrator no longer keeps a CPU core busy in documents with many clipping groups.** With the Layers panel open, Illustrator tested thousands of hair-thin rectangles against its visible area, and each test rebuilt the whole clip region. On a document with 3,000 clip groups the idle UI thread sat at 69% CPU; now 2%. The answers match Windows 10 exactly (checked there by the contributor). Patches 0190-0194, contributed in #68, thank you.
 
 ## 0.6.4 - 2026-12-01
 
