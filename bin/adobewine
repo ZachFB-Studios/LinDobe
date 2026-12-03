@@ -39,31 +39,7 @@ case "$cmd" in
   winecfg|regedit) exec wine "$cmd" ;;
   shell)       exec bash --rcfile <(echo "source '$ADOBEWINE_SRC/bin/env.sh'; PS1='(adobewine) \\w \$ '") ;;
   off)
-    if [ "${1:-}" != --force ]; then
-      W="$ADOBEWINE_SRC/lib/winclose.exe"
-      [ -f "$W" ] || W="$ADOBEWINE_HOME/winclose.exe"
-      [ -f "$W" ] || x86_64-w64-mingw32-gcc -O2 -o "$W" "$ADOBEWINE_SRC/tools/winclose/winclose.c"
-      declare -A close_names=()
-      while IFS='|' read -r command _ _ program _; do
-        [ "$command" = cc ] && continue
-        name="${program##*/}"
-        close_names["${name,,}"]="$name"
-      done < "$ADOBE_APP_CATALOG"
-      wine "$W" "${close_names[@]}" >/dev/null 2>&1
-      apps=$(printf '%s\n' "${close_names[@]}" | sed 's/[][\.^$*+?(){}|]/\\&/g' | paste -sd '|')
-      apps="^($apps)"
-      for _ in $(seq 60); do wine tasklist 2>/dev/null | grep -qiE "$apps" || break; sleep 1; done
-      if wine tasklist 2>/dev/null | grep -qiE "$apps"; then
-        echo "An Adobe app is still open (maybe asking to save). Close it, or run: adobewine off --force"; exit 1
-      fi
-    fi
-    # `wineserver -k` signals the server process whose pid the lock file's owner reports. In the Flatpak every
-    # `flatpak run` is a new sandbox with its own pid namespace, so from another sandbox that pid reads as 0 and
-    # -k silently does nothing (#63): the old Wine kept running and the next launch started a second one.
-    # wineboot has the server itself end every process, which works from any sandbox; -k is kept for the rest.
-    wineboot --kill --shutdown >/dev/null 2>&1
-    wineserver -k 2>/dev/null
-    # the server leaves once its last process is gone: wait until it releases the prefix's lock
+    # The server leaves once its last process is gone: server_running asks whether it still holds the prefix's lock.
     lock="/tmp/.wine-$(id -u)/$(stat -c 'server-%d-%i' "$WINEPREFIX" 2>/dev/null | awk -F- '{printf "server-%x-%x", $2, $3}')/lock"
     server_running() {
       [ -e "$lock" ] || return 1
@@ -76,7 +52,50 @@ fl = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack('hhqqi4x', fcntl.F_WRLCK, 0, 0, 
 sys.exit(0 if struct.unpack('hhqqi4x', fl)[0] == fcntl.F_WRLCK else 1)
 PY
     }
-    for _ in $(seq 40); do server_running || break; sleep 0.5; done
+    wait_server_gone() { for _ in $(seq "$1"); do server_running || return 0; sleep 0.5; done; ! server_running; }
+    if command -v python3 >/dev/null && ! server_running; then echo "All LinDobe processes stopped."; exit 0; fi
+
+    if [ "${1:-}" != --force ]; then
+      W="$ADOBEWINE_SRC/lib/winclose.exe"
+      [ -f "$W" ] || W="$ADOBEWINE_HOME/winclose.exe"
+      [ -f "$W" ] || x86_64-w64-mingw32-gcc -O2 -o "$W" "$ADOBEWINE_SRC/tools/winclose/winclose.c"
+      declare -A close_names=()
+      while IFS='|' read -r command _ _ program _; do
+        [ "$command" = cc ] && continue
+        name="${program##*/}"
+        [ -n "$name" ] && close_names["${name,,}"]="$name"
+      done < "$ADOBE_APP_CATALOG"
+      # Every Wine command waits for the prefix's startup to finish. When an app's exit took Wine's
+      # services down with it, a new command starts a fresh startup that never finishes, and each later
+      # command waits five minutes. So each one gets a time limit; if Wine does not answer, stop it at once.
+      responsive=1
+      if [ "${#close_names[@]}" -gt 0 ]; then
+        timeout 30 wine "$W" "${close_names[@]}" >/dev/null 2>&1; [ $? = 124 ] && responsive=0
+        apps=$(printf '%s\n' "${close_names[@]}" | sed 's/[][\.^$*+?(){}|]/\\&/g' | paste -sd '|')
+        apps="^($apps)"
+        open_apps() { local out; out=$(timeout 15 wine tasklist 2>/dev/null); [ $? = 124 ] && return 2
+                      grep -qiE "$apps" <<<"$out"; }
+        for _ in $(seq 60); do
+          [ $responsive = 1 ] || break
+          open_apps; r=$?
+          [ $r = 2 ] && responsive=0
+          [ $r = 0 ] || break
+          sleep 1
+        done
+        if [ $responsive = 1 ] && open_apps; then
+          echo "An Adobe app is still open (maybe asking to save). Close it, or run: adobewine off --force"; exit 1
+        fi
+      fi
+      [ $responsive = 1 ] || echo "Wine is not responding; stopping it."
+    fi
+    # `wineserver -k` ends every Wine process without running any Windows code, so it works even when Wine
+    # is stuck. From another Flatpak sandbox (its own pid namespace) the server's pid reads as 0; LinDobe's
+    # wineserver then asks through a control FIFO in the server's directory (patch 0195, #63).
+    wineserver -k 2>/dev/null
+    if ! wait_server_gone 20; then
+      timeout 30 wineboot --kill --shutdown >/dev/null 2>&1
+      wait_server_gone 20
+    fi
     if server_running; then
       if [ -n "${FLATPAK_ID:-}" ]; then echo "Wine is still running in this prefix. Stop it with: flatpak kill $FLATPAK_ID"
       else echo "Wine is still running in this prefix. Stop it with: wineserver -k"; fi

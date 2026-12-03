@@ -256,6 +256,11 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   made opaque by the surface flush that puts their first frame, or after WINE_POPUP_VEIL ms (default 150; 0 off).
   Moving along Photoshop's menu bar flashed menus black (#64). Pointer sweep across the menu bar on an Iris Xe
   squeezed to 2 cores and 4 GB: 79 of 118 menus black for 10-62 ms before; 0 of 119 after.
+- 0195 (2026-12-03): server: "wineserver -k" reaches a server in another pid namespace. In the Flatpak every
+  "flatpak run" is a new sandbox with its own pids, so the lock owner's pid reads as 0 there and -k did nothing
+  (#63). The server also listens on a FIFO, "kill", in its server directory (shared through /tmp); -k writes 'i'
+  (like SIGINT) or 'K' (like SIGKILL) there when the pid reads as 0. Acrobat open in one sandbox, "adobewine off
+  --force" from another: 34 processes gone in 1 s.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

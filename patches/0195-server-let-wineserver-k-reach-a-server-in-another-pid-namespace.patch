@@ -1,0 +1,158 @@
+From: le-birnes
+Subject: [PATCH] server: Let "wineserver -k" reach a server in another pid namespace.
+
+"wineserver -k" signals the pid that owns the server lock. When the caller runs in another pid namespace (a
+second Flatpak sandbox: every "flatpak run" gets its own), F_GETLK reports that owner as pid 0 and -k gave
+up without a word, so "adobewine off" left Wine running (public #63). The server now also listens on a FIFO,
+"kill", in its server directory, which /tmp shares between sandboxes; -k writes 'i' there when the owner's
+pid reads as 0 ('i' acts like SIGINT: kill all processes, then exit) and 'K' if the server is still there
+after the usual wait (like SIGKILL). -k does not run any Windows code, so it also works when Wine is stuck
+waiting for a prefix startup that never finishes.
+
+Checked: unshare -Upf --map-current-user wineserver -k stops a persistent server (stock: rc 1, server keeps
+running); Flatpak, Acrobat open in one sandbox, "adobewine off --force" from another: 34 processes gone in 1 s.
+---
+diff --git a/server/object.h b/server/object.h
+index 3c19d15..6263178 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -314,6 +314,7 @@ extern void start_watchdog(void);
+ extern void stop_watchdog(void);
+ extern int watchdog_triggered(void);
+ extern void init_signals(void);
++extern void init_control_fifo(void);
+ 
+ /* atom functions */
+ 
+diff --git a/server/request.c b/server/request.c
+index 5135ed5..cd1bb83 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -697,7 +697,7 @@ int wait_for_lock(void)
+ /* kill the wine server holding the lock */
+ int kill_lock_owner( int sig )
+ {
+-    int fd, i, ret = 0;
++    int fd, fifo = -1, i, ret = 0;
+     pid_t pid = 0;
+     struct flock fl;
+ 
+@@ -714,6 +714,20 @@ int kill_lock_owner( int sig )
+         fl.l_len    = 1;
+         if (fcntl( fd, F_GETLK, &fl ) == -1) goto done;
+         if (fl.l_type != F_WRLCK) goto done;  /* the file is not locked */
++        if (!pid && !fl.l_pid)
++        {
++            /* The owner is in another pid namespace (e.g. another Flatpak sandbox), so its pid
++             * reads as 0: ask it through its control FIFO instead of a signal. */
++            if (fifo == -1 && (fifo = open( "kill", O_WRONLY | O_NONBLOCK | O_CLOEXEC )) == -1) goto done;
++            if (i == 1)
++            {
++                if (sig == -1 || sig == SIGINT) ret = (write( fifo, "i", 1 ) == 1);
++                else if (sig == SIGKILL || sig == SIGTERM) ret = (write( fifo, "K", 1 ) == 1);
++                if (!ret || sig != -1) goto done;
++            }
++            usleep( 50000 * i );
++            continue;
++        }
+         if (!pid)  /* first time around */
+         {
+             if (!(pid = fl.l_pid)) goto done;  /* shouldn't happen */
+@@ -733,9 +747,11 @@ int kill_lock_owner( int sig )
+         usleep( 50000 * i );
+     }
+     /* waited long enough, now kill it */
+-    kill( pid, SIGKILL );
++    if (fifo != -1) write( fifo, "K", 1 );
++    else kill( pid, SIGKILL );
+ 
+  done:
++    if (fifo != -1) close( fifo );
+     close( fd );
+     return ret;
+ }
+@@ -877,6 +893,9 @@ void open_master_socket(void)
+         acquire_lock();
+     }
+ 
++    /* let "wineserver -k" reach us from another pid namespace */
++    init_control_fifo();
++
+     /* init the process tracing mechanism */
+     init_tracing_mechanism();
+     close( fd );
+diff --git a/server/signal.c b/server/signal.c
+index 0b38e23..ca7f921 100644
+--- a/server/signal.c
++++ b/server/signal.c
+@@ -20,12 +20,14 @@
+ 
+ #include "config.h"
+ 
++#include <fcntl.h>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <sys/time.h>
+ #include <poll.h>
+ #ifdef HAVE_SYS_RESOURCE_H
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #endif
+ #include <unistd.h>
+ 
+@@ -169,6 +171,55 @@ static void sigint_callback(void)
+     shutdown_master_socket();
+ }
+ 
++/* Control FIFO: "wineserver -k" from another pid namespace (a second Flatpak sandbox) reads the lock
++ * owner's pid as 0 and cannot signal us. It writes to this FIFO in the server directory instead:
++ * 'i' acts like SIGINT (kill all processes, then exit), 'K' like SIGKILL. */
++static void control_poll_event( struct fd *fd, int event );
++
++static const struct fd_ops control_fd_ops =
++{
++    .poll_event = control_poll_event,
++};
++
++static void control_poll_event( struct fd *fd, int event )
++{
++    char buf[16];
++    ssize_t i, n;
++
++    if (!(event & POLLIN)) return;
++    n = read( get_unix_fd( fd ), buf, sizeof(buf) );
++    for (i = 0; i < n; i++)
++    {
++        if (buf[i] == 'K') _exit( 1 );
++        if (buf[i] == 'i') sigint_callback();
++    }
++}
++
++void init_control_fifo(void)
++{
++    struct handler *handler;
++    int fd;
++
++    unlink( "kill" );
++    if (mkfifo( "kill", 0600 ) == -1) return;
++    if ((fd = open( "kill", O_RDWR | O_NONBLOCK | O_CLOEXEC )) == -1) return;
++    if (!(handler = alloc_object( &handler_ops )))
++    {
++        close( fd );
++        return;
++    }
++    handler->pipe_write = -1;
++    handler->pending    = 0;
++    handler->callback   = NULL;
++    if (!(handler->fd = create_anonymous_fd( &control_fd_ops, fd, &handler->obj, 0 )))
++    {
++        release_object( handler );
++        return;
++    }
++    set_fd_events( handler->fd, POLLIN );
++    make_object_permanent( &handler->obj );
++}
++
+ /* SIGHUP handler */
+ static void do_sighup( int signum )
+ {
