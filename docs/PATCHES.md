@@ -153,5 +153,6 @@ to WineHQ; help with that is very welcome.
 | 0193 | gdiplus | GdipIsVisiblePathPoint builds only the tested pixel. Test: tests/gdiplus/isvisible.c |
 | 0194 | gdiplus | GdipIsVisiblePoint answers from the cached visible clip (14 -> 0.11 us on a path clip) and tests the point in device space once, not with the world transform applied twice. Test: tests/gdiplus/isvisible.c |
 | 0195 | server | `wineserver -k` reaches a server in another pid namespace (another Flatpak sandbox, where the lock owner's pid reads as 0) through a `kill` FIFO in the server directory: `adobewine off` stops Wine from any sandbox (#63). Test: unshare -Upf --map-current-user wineserver -k |
+| 0196 | dwrite | Skip glyphs with unrepresentable origins and reject texture dimensions that overflow bitmap size or offset calculations. Test: `tests/dwrite/glyph-origin.c` |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
