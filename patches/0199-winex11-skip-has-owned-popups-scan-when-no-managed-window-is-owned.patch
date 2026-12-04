@@ -1,0 +1,106 @@
+From: ZachFB-Studios
+Subject: [PATCH] winex11.drv: Skip the has_owned_popups scan when no managed window is owned.
+
+is_window_managed calls has_owned_popups for every SetWindowPos of an unmanaged popup, which fetched the whole
+top-level list from the server and asked for the owner of each window. The driver now keeps the list of its
+managed windows and only scans when one of them has an owner.
+
+Checked: the z-order test prints the same as unpatched Wine; Photoshop, Illustrator, After Effects, Acrobat and
+Lightroom start, draw and close normally.
+---
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index be978f21..cbe8ff99 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -368,12 +368,67 @@ static HWND *build_hwnd_list(void)
+     }
+ }
+ 
++/* has_owned_popups ran for every SetWindowPos of an unmanaged popup (is_window_managed) and
++ * fetched the whole top-level window list from the server, then asked the owner of each window above the popup,
++ * a server call for every window of another process. Opening Photoshop's Layer Style dialog did that some 20,000
++ * times. Only a managed window of this process can make the answer TRUE, so the driver now keeps the list of its
++ * managed windows: when none of them is owned by hwnd the answer is FALSE without the scan, and the scan runs as
++ * before otherwise. */
++static pthread_mutex_t managed_list_mutex = PTHREAD_MUTEX_INITIALIZER;
++static HWND *managed_list;
++static UINT managed_count, managed_alloc;
++
++static void managed_list_update( HWND hwnd, BOOL managed )
++{
++    UINT i;
++
++    pthread_mutex_lock( &managed_list_mutex );
++    if (managed_alloc == ~0u) goto done;  /* list unusable after an allocation failure */
++    for (i = 0; i < managed_count; i++) if (managed_list[i] == hwnd) break;
++    if (managed && i == managed_count)
++    {
++        if (managed_count == managed_alloc)
++        {
++            UINT alloc = managed_alloc ? managed_alloc * 2 : 32;
++            HWND *list = realloc( managed_list, alloc * sizeof(*list) );
++            if (list) { managed_list = list; managed_alloc = alloc; }
++        }
++        if (managed_count < managed_alloc) managed_list[managed_count++] = hwnd;
++        else managed_alloc = ~0u;  /* out of memory: list incomplete, never trusted again */
++    }
++    else if (!managed && i < managed_count) managed_list[i] = managed_list[--managed_count];
++done:
++    pthread_mutex_unlock( &managed_list_mutex );
++}
++
++/* FALSE when no managed window of this process is owned by hwnd, TRUE when one may be (or the list is unusable) */
++static BOOL may_have_managed_owned( HWND hwnd )
++{
++    HWND local[64], *list = local;
++    UINT i, count;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &managed_list_mutex );
++    count = managed_count;
++    if (managed_alloc == ~0u) count = ~0u;
++    else if (count > ARRAY_SIZE(local) && !(list = malloc( count * sizeof(*list) ))) count = ~0u;
++    if (count != ~0u) memcpy( list, managed_list, count * sizeof(*list) );
++    pthread_mutex_unlock( &managed_list_mutex );
++    if (count == ~0u) return TRUE;
++
++    for (i = 0; i < count && !ret; i++)
++        ret = list[i] != hwnd && NtUserGetWindowRelative( list[i], GW_OWNER ) == hwnd;
++    if (list != local) free( list );
++    return ret;
++}
++
+ static BOOL has_owned_popups( HWND hwnd )
+ {
+     HWND *list;
+     UINT i;
+     BOOL ret = FALSE;
+ 
++    if (!may_have_managed_owned( hwnd )) return FALSE;
+     if (!(list = build_hwnd_list())) return FALSE;
+ 
+     for (i = 0; list[i] != HWND_BOTTOM; i++)
+@@ -1788,6 +1843,7 @@ static void window_set_managed( struct x11drv_win_data *data, BOOL new_managed )
+     window_set_wm_state( data, WithdrawnState, FALSE ); /* no WM_STATE is pending, requested immediately */
+ 
+     data->managed = new_managed;
++    managed_list_update( data->hwnd, new_managed );
+     TRACE( "window %p/%lx, requesting override-redirect %u -> %u serial %lu\n", data->hwnd, data->whole_window,
+            !old_managed, !new_managed, NextRequest( data->display ) );
+     XChangeWindowAttributes( data->display, data->whole_window, CWOverrideRedirect, &attr );
+@@ -2571,6 +2627,7 @@ static void create_whole_window( struct x11drv_win_data *data )
+         data->whole_colormap = XCreateColormap( data->display, root_window, data->vis.visual, AllocNone );
+ 
+     data->managed = is_window_managed( data->hwnd, SWP_NOACTIVATE, FALSE );
++    managed_list_update( data->hwnd, data->managed );
+     mask = get_window_attributes( data, &attr ) | CWOverrideRedirect;
+     attr.override_redirect = !data->managed;
+ 
+@@ -2644,6 +2701,7 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
+     data->whole_window = data->client_window = 0;
+     data->whole_colormap = 0;
+     data->managed = FALSE;
++    managed_list_update( data->hwnd, FALSE );
+ 
+     memset( &data->desired_state, 0, sizeof(data->desired_state) );
+     memset( &data->pending_state, 0, sizeof(data->pending_state) );

@@ -1,0 +1,139 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Update the top-level window's state only when a child can change it.
+
+Creating a child window, destroying one, moving one to another top-level window, or showing one through
+SetWindowLong(WS_VISIBLE) each ran update_window_state on the top-level window: a full no-op SetWindowPos.
+Photoshop builds its dialogs from hundreds of controls, ~1,000 of these per Layer Style open. The top-level
+window's state only depends on such a child when its tree is layered or holds a GL/Vulkan client surface, so
+that is checked first (this process's own window data and client surface list, no server call).
+
+Checked: child create/destroy/reparent/show-by-style results (including a layered child) print the same as
+unpatched Wine.
+---
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index a20359e9..de624358 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -796,6 +796,76 @@ HWND get_parent( HWND hwnd )
+     return retval;
+ }
+ 
++/* is hwnd ancestor or one of its descendants? Walks this process's own parent links: no server call.
++ * Anything not local counts as yes. */
++static BOOL is_local_self_or_descendant( HWND ancestor, HWND hwnd )
++{
++    HWND desktop = get_desktop_window(), parent;
++    int depth;
++    WND *win;
++
++    for (depth = 0; hwnd && hwnd != desktop && depth < 256; depth++)
++    {
++        if (hwnd == ancestor) return TRUE;
++        if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return TRUE;
++        parent = win->parent;
++        release_win_ptr( win );
++        hwnd = parent;
++    }
++    return depth >= 256;
++}
++
++/* Creating a child window, destroying one, or moving one to another top-level window
++ * ran update_window_state on the top-level window(s): a full no-op SetWindowPos each (Photoshop: ~1,000 per
++ * Layer Style open, while building and tearing down the dialog's controls). Their state only changes when
++ * that child's tree is layered or holds a GL/Vulkan client surface (clipping, surface choice). */
++static BOOL reparent_affects_toplevel( HWND hwnd )
++{
++    struct client_surface *surface;
++    HWND hwnds[32];
++    int count = 0, i;
++    BOOL ret;
++    WND *win;
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return TRUE;
++    ret = (win->flags & WIN_LAYERED_CHILDREN) || (win->dwExStyle & WS_EX_LAYERED) ||
++          win->pixel_format || win->clip_clients;
++    release_win_ptr( win );
++    if (ret) return TRUE;
++
++    pthread_mutex_lock( &surfaces_lock );
++    LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
++    {
++        if (count == ARRAY_SIZE(hwnds)) { ret = TRUE; break; }
++        hwnds[count++] = surface->hwnd;
++    }
++    LIST_FOR_EACH_ENTRY( surface, &unused_surfaces, struct client_surface, entry )
++    {
++        if (ret || count == ARRAY_SIZE(hwnds)) { ret = TRUE; break; }
++        hwnds[count++] = surface->hwnd;
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++
++    for (i = 0; !ret && i < count; i++) ret = is_local_self_or_descendant( hwnd, hwnds[i] );
++    return ret;
++}
++
++/* A child window that is not layered, has no surface of its own and no GL/Vulkan client
++ * surface in its tree: showing it by style (SetWindowLong WS_VISIBLE, as Photoshop does for its controls)
++ * changes nothing update_window_state would apply. */
++static BOOL plain_child_window( HWND hwnd )
++{
++    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
++    BOOL ret;
++    WND *win;
++
++    if (!parent || parent == get_desktop_window()) return FALSE;
++    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
++    ret = !win->surface;
++    release_win_ptr( win );
++    return ret && !reparent_affects_toplevel( hwnd );
++}
++
+ /*****************************************************************
+  *           NtUserSetParent (win32u.@)
+  */
+@@ -878,7 +948,7 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
+ 
+     new_toplevel = NtUserGetAncestor( parent, GA_ROOT );
+     old_toplevel = NtUserGetAncestor( old_parent, GA_ROOT );
+-    if (new_toplevel != old_toplevel)
++    if (new_toplevel != old_toplevel && reparent_affects_toplevel( full_handle ))
+     {
+         if (new_toplevel) update_window_state( new_toplevel );
+         if (old_toplevel) update_window_state( old_toplevel );
+@@ -1577,7 +1647,7 @@ UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
+     if (!ok) return 0;
+ 
+     user_driver->pSetWindowStyle( hwnd, GWL_STYLE, &style );
+-    if (made_visible) update_window_state( hwnd );
++    if (made_visible && !plain_child_window( hwnd )) update_window_state( hwnd );
+ 
+     return style.styleOld;
+ }
+@@ -1752,7 +1822,7 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
+         style.styleOld = retval;
+         style.styleNew = newval;
+         user_driver->pSetWindowStyle( hwnd, offset, &style );
+-        if (made_visible || layered) update_window_state( hwnd );
++        if (layered || (made_visible && !plain_child_window( hwnd ))) update_window_state( hwnd );
+         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
+     }
+ 
+@@ -5947,7 +6017,7 @@ LRESULT destroy_window( HWND hwnd )
+ 
+     if (hwnd == get_capture()) user_driver->pSetCapture( NULL, 0, toplevel );
+ 
+-    if (toplevel && toplevel != hwnd)
++    if (toplevel && toplevel != hwnd && reparent_affects_toplevel( hwnd ))
+     {
+         update_window_state( toplevel );
+         if (has_layered_children( toplevel )) refresh_window_surface( toplevel );
+@@ -6653,7 +6723,8 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+     set_thread_dpi_awareness_context( context );
+ 
+     toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+-    if (toplevel && toplevel != hwnd) update_window_state( toplevel );
++    if (toplevel && toplevel != hwnd && reparent_affects_toplevel( hwnd ))
++        update_window_state( toplevel );
+ 
+     return hwnd;
+ 

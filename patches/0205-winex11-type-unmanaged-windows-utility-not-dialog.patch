@@ -1,0 +1,40 @@
+From: ZachFB-Studios
+Subject: [PATCH] winex11.drv: Don't give unmanaged windows the DIALOG window type.
+
+Owned popups got _NET_WM_WINDOW_TYPE_DIALOG even when they are override-redirect. Some compositors give keyboard
+focus to override-redirect windows that look like dialogs (Hyprland: XSurface::wantsFocus), so every Photoshop
+drag readout, HUD and tooltip popup took the keyboard focus. Unmanaged windows now get UTILITY, which EWMH
+compositors don't focus; the type is set again if the window later becomes managed.
+
+Note: this changes what the compositor sees for every unmanaged Wine window. Managed windows are unchanged.
+Seen before: Hyprland reported Photoshop's drag readout as the active window while dragging (activewindow
+events), then focus fell to whatever was under the pointer. Not measured separately after the change.
+Checked: Photoshop, Illustrator, After Effects, Acrobat and Lightroom start, draw and close normally.
+---
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index fc38c99a..51bceabd 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1293,7 +1293,13 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
+      * only normal windows, and doesn't handle correctly TRANSIENT_FOR hint for
+      * dialogs owned by fullscreen windows.
+      */
+-    if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
++    /* An unmanaged (override-redirect) window is no dialog. Some compositors give
++     * initial focus to override-redirect windows typed DIALOG (Hyprland: XSurface::wantsFocus), so every
++     * Photoshop drag readout, HUD and tooltip popup took the keyboard focus. UTILITY does not ask for it.
++     * Re-set when the window becomes managed. */
++    if (!data->managed)
++        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_UTILITY );
++    else if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DIALOG );
+     else
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_NORMAL );
+@@ -1847,6 +1853,7 @@ static void window_set_managed( struct x11drv_win_data *data, BOOL new_managed )
+     TRACE( "window %p/%lx, requesting override-redirect %u -> %u serial %lu\n", data->hwnd, data->whole_window,
+            !old_managed, !new_managed, NextRequest( data->display ) );
+     XChangeWindowAttributes( data->display, data->whole_window, CWOverrideRedirect, &attr );
++    set_wm_hints( data );  /* window type now follows the managed style */
+ 
+     window_set_wm_state( data, wm_state, activate ); /* queue another WM_STATE request with the desired state */
+ }
