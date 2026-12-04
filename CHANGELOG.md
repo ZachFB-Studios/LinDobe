@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.6 - 2026-12-04
+
+- **After Effects no longer crashes when you scrub a nested composition built from a layered PSD.** A text layer could report a glyph position hundreds of millions of pixels off the canvas, and After Effects crashed on its display thread while drawing it. Glyphs with impossible positions are now skipped, and texture sizes that would overflow are refused. Tested in two After Effects 2027 sessions on the composition that crashed before. Patch 0196, contributed in #78, thank you.
+
+- **Photoshop's WinTab pen input does far less wasted work.** With WinTab, Photoshop asks "any new pen packets?" and "how big is the largest record?" in a tight loop while you draw. Under Wine each of those questions went through the graphics driver: about 85,000 driver calls in one stroke, now 15. The log no longer fills with hundreds of thousands of `Return proper size` lines. Pressure works as before. This does not fix the stroke lag reported in #76 yet; that is still being investigated. Patch 0197.
+
 ## 0.6.5 - 2026-12-03
 
 - **Flatpak: all apps of a prefix now run in one sandbox.** Every menu entry and every `adobewine` command started a new Flatpak sandbox, but they all shared one Wine server, and Wine addresses its threads by process numbers that differ from sandbox to sandbox. Opening an app while another sandbox ran Wine could stop that Wine server or leave it stuck: After Effects started a second time hung, and other apps froze (#63). The first sandbox that starts Wine now hosts the prefix; later commands (apps, `run`, `winecfg`, `regedit`, `off`) are handed to it and their output and exit code come back. Tested: After Effects closed and started again from a new sandbox opens in 12 s (before: Wine stopped and it hung); Notepad started from a second sandbox runs beside Acrobat; `off` from a third sandbox stops everything in 2 s.

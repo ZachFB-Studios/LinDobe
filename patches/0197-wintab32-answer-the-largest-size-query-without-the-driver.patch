@@ -1,0 +1,90 @@
+From: le-birnes
+Subject: [PATCH] wintab32: Answer WTInfo(0) from a short-lived cache; leave an empty poll's buffer alone.
+
+Photoshop 2027 with WinTab polls in a tight loop while a pen draws: WTPacketsGet, and when the queue is empty,
+WTInfoW(0, 0, NULL), tens of thousands of times a second (85,655 rounds for 274 packets in a 1 s stroke; public
+#76). On Windows both are cheap reads inside the tablet driver's DLL. Here every WTInfo(0) went into the display
+driver, and with fixme messages on (any WINEDEBUG that names a channel) each one also printed
+"fixme:wintab32:get_tablet_info Return proper size": 622,991 lines in a 3 s stroke in the reporter's log.
+
+- WTInfo(0, ...) (the largest buffer any category needs) only changes when a tablet comes or goes: keep the
+  driver's answer for 500 ms.
+- WTPacketsGet with an empty queue returns before blanking the caller's buffer (128 packets for Photoshop).
+- winex11: print that fixme once.
+
+Measured (laptop, Photoshop 28.0, useWinTab on): one stroke, 173,333 WTPacketsGet rounds with 15 driver calls
+(before: 85,655 rounds, 85,654 driver calls). Pen pressure unchanged.
+---
+diff --git a/dlls/wintab32/context.c b/dlls/wintab32/context.c
+index e730477..54469f0 100644
+--- a/dlls/wintab32/context.c
++++ b/dlls/wintab32/context.c
+@@ -380,12 +380,34 @@ static UINT DriverInfo(UINT category, UINT index, void *output)
+     return NtUserMessageCall(NULL, NtUserWintabInfo, category, index, output, NtUserWintabDriverCall, FALSE);
+ }
+ 
++/* WTInfo(0, ...) asks for the largest buffer any category needs. Photoshop asks it after every empty
++ * WTPacketsGet, tens of thousands of times a second while a pen draws; on Windows the answer is a cheap read in
++ * the driver's DLL, here it was a call into the display driver each time. The answer only changes when a tablet
++ * comes or goes, so keep it for a short while. */
++static UINT largest_info_size(void)
++{
++    static UINT size;
++    static DWORD stamp;
++    static BOOL valid;
++    DWORD now = GetTickCount();
++
++    if (!valid || now - stamp > 500)
++    {
++        size = DriverInfo(0, 0, NULL);
++        stamp = now;
++        valid = TRUE;
++    }
++    return size;
++}
++
+ static UINT WTInfoT(UINT wCategory, UINT nIndex, LPVOID lpOutput, BOOL bUnicode)
+ {
+     UINT result;
+ 
+     if (!LoadTablet()) return 0;
+ 
++    if (wCategory == 0) return largest_info_size();
++
+     TRACE("(%d, %d, %p, %d)\n", wCategory, nIndex, lpOutput, bUnicode);
+ 
+     /*
+@@ -585,15 +607,16 @@ int WINAPI WTPacketsGet(HCTX hCtx, int cMaxPkts, LPVOID lpPkts)
+         return 0;
+     }
+ 
+-    if (lpPkts != NULL)
+-        TABLET_BlankPacketData(context,lpPkts,cMaxPkts);
+-
++    /* An empty queue is the common answer to a polling application: leave its buffer alone then. */
+     if (context->PacketsQueued == 0)
+     {
+         LeaveCriticalSection(&csTablet);
+         return 0;
+     }
+ 
++    if (lpPkts != NULL)
++        TABLET_BlankPacketData(context,lpPkts,cMaxPkts);
++
+     limit = min(cMaxPkts,context->PacketsQueued);
+ 
+     if(ptr != NULL)
+diff --git a/dlls/winex11.drv/wintab.c b/dlls/winex11.drv/wintab.c
+index f750368..5273226 100644
+--- a/dlls/winex11.drv/wintab.c
++++ b/dlls/winex11.drv/wintab.c
+@@ -1244,7 +1244,8 @@ static UINT get_tablet_info( UINT wCategory, UINT nIndex, void *lpOutput )
+             TRACE("%i cursors\n",gNumCursors);
+             if (gNumCursors>0)
+             {
+-                FIXME("Return proper size\n");
++                static BOOL once;
++                if (!once++) FIXME("Return proper size\n");
+                 rc = 200;
+             }
+             break;

@@ -261,6 +261,14 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   (#63). The server also listens on a FIFO, "kill", in its server directory (shared through /tmp); -k writes 'i'
   (like SIGINT) or 'K' (like SIGKILL) there when the pid reads as 0. Acrobat open in one sandbox, "adobewine off
   --force" from another: 34 processes gone in 1 s.
+- 0196 (2026-12-04, #78, contributed): dwrite: glyphs with unrepresentable origins are skipped, and texture sizes
+  that overflow the bitmap size or signed offset arithmetic are rejected. After Effects 2027 crashed on its display
+  thread scrubbing a nested comp from a layered PSD (a glyph left bound near -536 million). Test:
+  tests/dwrite/glyph-origin.c.
+- 0197 (2026-12-04): wintab32: WTInfo(0) answered from a 500 ms cache; WTPacketsGet on an empty queue no longer
+  blanks the caller's buffer; winex11 prints "Return proper size" once. Photoshop 2027 with WinTab polls
+  WTPacketsGet + WTInfoW(0,0,NULL) in a tight loop while a pen draws (#76). One stroke: 85,654 driver calls -> 15;
+  pressure unchanged.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
