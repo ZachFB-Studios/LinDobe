@@ -12,6 +12,9 @@ colour key and no dirty rect are cropped; anything else keeps the full window.
 Note: the X window of these popups is smaller than their Win32 rect.
 Checked: crop exact for top-down and bottom-up DIBs (fully transparent frame: 1x1); GetWindowRect,
 WindowFromPoint and plain layered windows unchanged; Photoshop drag/transform shows no boxes.
+
+The crop is forgotten when WS_EX_LAYERED is removed, so a window that becomes layered again (for example with
+SetLayeredWindowAttributes) is never clipped by an old crop.
 ---
 diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
 index 95cae85e..32b5c482 100644
@@ -26,10 +29,19 @@ index 95cae85e..32b5c482 100644
  
  /* WND flags values */
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index de624358..f53dd650 100644
+index de624358..585c6dc6 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -2386,6 +2386,89 @@ done:
+@@ -1808,6 +1808,8 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
+     }
+ 
+     if (offset == GWL_EXSTYLE && ((style.styleOld ^ style.styleNew) & WS_EX_LAYERED)) layered = TRUE;
++    /* the crop belongs to the UpdateLayeredWindow contents: forget it with WS_EX_LAYERED */
++    if (layered && !(style.styleNew & WS_EX_LAYERED)) SetRectEmpty( &win->layered_crop );
+     if ((offset == GWL_STYLE && ((style.styleOld ^ style.styleNew) & WS_VISIBLE)) || layered)
+     {
+         made_visible = (win->dwStyle & WS_VISIBLE) != 0;
+@@ -2386,6 +2388,89 @@ done:
  }
  
  
@@ -119,7 +131,7 @@ index de624358..f53dd650 100644
  static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
  {
      struct ratio dpi = get_dpi_for_window( hwnd );
-@@ -2393,6 +2476,7 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+@@ -2393,6 +2478,7 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
      RECT visible_rect, rect = {0};
  
      if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
@@ -127,7 +139,7 @@ index de624358..f53dd650 100644
      if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || decorated_mode == DECORATED_NONE) return rects->window;
      if (decorated_mode == DECORATED_OWNED && !get_window_relative( hwnd, GW_OWNER )) return rects->window;
      if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
-@@ -3114,6 +3198,15 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -3114,6 +3200,15 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
  
      TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
  
@@ -143,7 +155,7 @@ index de624358..f53dd650 100644
      surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
      apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
      if (!surface) return FALSE;
-@@ -3126,28 +3219,33 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+@@ -3126,28 +3221,33 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
      else
      {
          BLENDFUNCTION src_blend = { AC_SRC_OVER, 0, 255, 0 };

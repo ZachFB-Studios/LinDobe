@@ -14,11 +14,17 @@ an event range covering every WinEvent hook that applies to the thread (it may b
 outside it are skipped without asking.
 
 Checked: SendMessage with CALLWNDPROC+RET hooks 43.75 -> 0.93 us (Windows 10 on the same test: 5.64 us). Hook
-order, CallNextHookEx, hooks set/removed from another thread, one-shot hooks that unhook themselves and global
-hooks print the same as unpatched Wine; WinEvent delivery, ranges and WINEVENT_* flags too.
+order, CallNextHookEx, hooks set/removed from another thread, one-shot hooks that unhook themselves (also before
+calling CallNextHookEx, and hooks that remove a later hook) and global hooks print the same as unpatched Wine;
+WinEvent delivery, ranges and WINEVENT_* flags too.
+
+A cached chain doesn't hold the server's in-use count (no start_hook_chain), so a hook that removes itself is taken
+out of the chain at once instead of only being marked, and the server then finds no next hook from it. When the
+hooks changed while a chain runs and the server has no next hook for the current one, CallNextHookEx goes on with
+the first later hook of the cached chain that still exists, which is the one a running chain would reach.
 ---
 diff --git a/dlls/win32u/hook.c b/dlls/win32u/hook.c
-index b0f49e84..2f85ffb5 100644
+index b0f49e84..5d3e2d5d 100644
 --- a/dlls/win32u/hook.c
 +++ b/dlls/win32u/hook.c
 @@ -72,6 +72,144 @@ BOOL is_hooked( INT id )
@@ -166,7 +172,13 @@ index b0f49e84..2f85ffb5 100644
  /***********************************************************************
   *           NtUserSetWindowsHookEx   (win32u.@)
   */
-@@ -367,6 +505,33 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+@@ -364,16 +502,57 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+     struct user_thread_info *thread_info = get_user_thread_info();
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
++    HHOOK rest[HOOK_CACHE_MAX];  /* cached hooks after the current one, if the chain changed while it runs */
++    UINT rest_count = 0, rest_id = 0, k;
++    BOOL found = FALSE;
  
      memset( &info, 0, sizeof(info) );
  
@@ -183,7 +195,18 @@ index b0f49e84..2f85ffb5 100644
 +            if (!cache || !cache->serial) continue;
 +            for (j = 0; j < cache->count; j++) if (cache->entry[j].handle == thread_info->hook) break;
 +            if (j == cache->count) continue;
-+            if (!hook_cache_get( i + WH_MINHOOK, &count )) break;  /* hooks changed: ask the server */
++            if (!hook_cache_get( i + WH_MINHOOK, &count ))
++            {
++                /* hooks changed: ask the server below. A cached chain doesn't hold the server's in-use count
++                 * (no start_hook_chain), so a hook that removed itself before calling CallNextHookEx (the usual
++                 * one-shot pattern) is already taken out of the chain there instead of only marked, and the
++                 * server finds no next hook from it. Keep the cached hooks after it: if the server has no next
++                 * hook for the current one, the chain goes on with the first of them that still exists, which
++                 * is the one a running chain would reach (removed ones are skipped, as marked ones are). */
++                for (k = j + 1; k < cache->count; k++) rest[rest_count++] = cache->entry[k].handle;
++                rest_id = i + WH_MINHOOK;
++                break;
++            }
 +            if (j + 1 == cache->count) return 0;  /* end of the chain */
 +            info.handle       = cache->entry[j + 1].handle;
 +            info.id           = i + WH_MINHOOK;
@@ -200,7 +223,53 @@ index b0f49e84..2f85ffb5 100644
      SERVER_START_REQ( get_hook_info )
      {
          req->handle = wine_server_user_handle( thread_info->hook );
-@@ -432,10 +597,38 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+         req->get_next = 1;
+         req->event = EVENT_MIN;
+         wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
+-        if (!wine_server_call_err( req ))
++        if (rest_id ? !wine_server_call( req ) : !wine_server_call_err( req ))
+         {
+             module[wine_server_reply_size(req) / sizeof(WCHAR)] = 0;
+             info.handle       = wine_server_ptr_handle( reply->handle );
+@@ -382,10 +561,37 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+             info.tid          = reply->tid;
+             info.proc         = wine_server_get_ptr( reply->proc );
+             info.next_unicode = reply->unicode;
++            /* with the chain changed, "no next hook" can also mean the current hook was unlinked */
++            found = !rest_id || info.handle;
+         }
+     }
+     SERVER_END_REQ;
+ 
++    /* the current hook is gone or unlinked (see above): next cached hook that still exists */
++    for (k = 0; !found && k < rest_count; k++)
++    {
++        SERVER_START_REQ( get_hook_info )
++        {
++            req->handle = wine_server_user_handle( rest[k] );
++            req->get_next = 0;
++            req->event = EVENT_MIN;
++            wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
++            if (!wine_server_call( req ) && reply->proc)
++            {
++                module[wine_server_reply_size(req) / sizeof(WCHAR)] = 0;
++                info.handle       = wine_server_ptr_handle( reply->handle );
++                info.id           = reply->id;
++                info.pid          = reply->pid;
++                info.tid          = reply->tid;
++                info.proc         = wine_server_get_ptr( reply->proc );
++                info.next_unicode = reply->unicode;
++                found = TRUE;
++            }
++        }
++        SERVER_END_REQ;
++    }
++    if (rest_id && !found) return 0;  /* nothing left in this chain */
++
+     info.code   = code;
+     info.wparam = wparam;
+     info.lparam = lparam;
+@@ -432,10 +638,38 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
      struct win_hook_params info;
      WCHAR module[MAX_PATH];
      DWORD_PTR ret;
@@ -240,7 +309,7 @@ index b0f49e84..2f85ffb5 100644
      {
          TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
          return 0;
-@@ -445,6 +638,8 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+@@ -445,6 +679,8 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
      info.prev_unicode = TRUE;
      info.id = id;
  
@@ -249,7 +318,7 @@ index b0f49e84..2f85ffb5 100644
      SERVER_START_REQ( start_hook_chain )
      {
          req->id = info.id;
-@@ -458,9 +653,11 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+@@ -458,9 +694,11 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
              info.tid          = reply->tid;
              info.proc         = wine_server_get_ptr( reply->proc );
              info.next_unicode = reply->unicode;
@@ -261,7 +330,7 @@ index b0f49e84..2f85ffb5 100644
      if (!info.tid && !info.proc) return 0;
  
      info.code   = code;
-@@ -550,6 +747,28 @@ BOOL WINAPI NtUserUnhookWinEvent( HWINEVENTHOOK handle )
+@@ -550,6 +788,28 @@ BOOL WINAPI NtUserUnhookWinEvent( HWINEVENTHOOK handle )
      return ret;
  }
  
@@ -290,7 +359,7 @@ index b0f49e84..2f85ffb5 100644
  /***********************************************************************
   *           NtUserNotifyWinEvent   (win32u.@)
   */
-@@ -576,6 +795,12 @@ void WINAPI NtUserNotifyWinEvent( DWORD event, HWND hwnd, LONG object_id, LONG c
+@@ -576,6 +836,12 @@ void WINAPI NtUserNotifyWinEvent( DWORD event, HWND hwnd, LONG object_id, LONG c
          return;
      }
  
