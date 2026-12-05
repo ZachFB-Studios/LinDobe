@@ -168,5 +168,9 @@ to WineHQ; help with that is very welcome.
 | 0208 | winex11 | Unmanaged windows are typed `_NET_WM_WINDOW_TYPE_UTILITY` instead of DIALOG, so Hyprland no longer focuses Photoshop's drag readout and tooltips. Contributed (#77) |
 | 0209 | win32u | Click-through layered popups get an X window cut to the pixels they draw: no frosted boxes behind Photoshop's drag readout on blurring compositors. Contributed (#77) |
 | 0210 | dwrite | Translate glyph bounds in 64-bit arithmetic and skip glyphs whose translated rectangle cannot be represented. Test: `tests/dwrite/glyph-origin.c` |
+| 0211 | win32u | Late copies of offscreen (child window) Vulkan surfaces are scheduled instead of waited for inside the present: After Effects' panels no longer appear one after another (present 11 -> 1 ms). Contributed (#84) |
+| 0212 | win32u | Offscreen swapchains paced for FIFO share one refresh grid, so they no longer wait for each other's vsync sleep. Contributed (#84) |
+| 0213 | win32u, server | Invalidations already covered by one the thread sent are skipped while the desktop's paint serial is unchanged. Contributed (#84) |
+| 0214 | win32u | `SetCursor` with the cursor that is already set skips the server. Contributed (#84) |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

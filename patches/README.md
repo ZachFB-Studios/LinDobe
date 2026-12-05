@@ -307,6 +307,22 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   per-pixel alpha) get a visible rect, and so an X window, cut to the pixels they draw. Photoshop's 256x256 drag
   readout draws a ~56x24 label; compositors that blur behind transparency (Hyprland) showed the rest as frosted grey
   boxes while dragging or transforming. Gone with the patch; the Win32 window rect is unchanged.
+- 0211 (2026-12-04, #84, contributed): win32u: late copies of offscreen (child window) Vulkan surfaces to their
+  top-level window are scheduled instead of waited for inside vkQueuePresentKHR (present wait, vkQueueWaitIdle +
+  usleep); they run on the next present or before a thread waits for messages, and a posted internal message
+  (WM_WINE_CLIENT_SURFACE_RECOPY) wakes the window's thread. DXVK presents every swapchain from one thread, so After
+  Effects' ~40 panels waited for each other: present 11 -> 1 ms (p50), a layout change's panels drawn in 1,463 ->
+  504 ms. A late copy into a window resized since the present shows the frame unscaled and cropped
+  (DXGI_SCALING_NONE) instead of stretched, so a collapsed panel no longer shows its old content squashed.
+- 0212 (2026-12-04, #84, contributed): win32u: offscreen swapchains paced for FIFO share one refresh grid; a
+  swapchain may run one refresh ahead and only then sleeps, so swapchains no longer wait for each other's vsync
+  sleep.
+- 0213 (2026-12-04, #84, contributed): win32u/server: an invalidation covered by one the thread already sent is
+  skipped while desktop_shm->paint_serial is unchanged (the server changes it whenever an update region may shrink
+  or move, erase/frame flags clear, or a window moves, restyles, reparents or changes shape). After Effects:
+  redraw_window 8,911 -> 2,071 per minute. Protocol 969 -> 970.
+- 0214 (2026-12-04, #84, contributed): win32u: SetCursor with the cursor the thread input already has skips the
+  server. After Effects: set_cursor 3,175 -> 24 per minute.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

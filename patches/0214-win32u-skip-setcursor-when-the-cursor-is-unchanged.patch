@@ -1,0 +1,51 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Skip SetCursor when the cursor is unchanged.
+
+Applications answer every WM_SETCURSOR with SetCursor, so once per mouse move, nearly always with the cursor that
+is already set (99% in After Effects). The server only stores the handle and does nothing else when it doesn't
+change, so read the thread input's current cursor from shared memory and skip the request when it is the same
+valid cursor (the previous cursor returned is that cursor).
+
+Checked: After Effects UI thread set_cursor 3,175 -> 24 per minute (same runs as 0211); no wrong cursors seen.
+---
+diff --git a/dlls/win32u/cursoricon.c b/dlls/win32u/cursoricon.c
+index 1dfcb6e2..cfada66b 100644
+--- a/dlls/win32u/cursoricon.c
++++ b/dlls/win32u/cursoricon.c
+@@ -107,6 +107,21 @@ INT WINAPI NtUserShowCursor( BOOL show )
+ /***********************************************************************
+  *	     NtUserSetCursor (win32u.@)
+  */
++/* Applications answer every WM_SETCURSOR with SetCursor, so once per mouse move, nearly always with the cursor
++ * that is already set. The server only stores the handle when it doesn't change, so check the thread input's
++ * current cursor in shared memory first. */
++static BOOL cursor_already_set( HCURSOR cursor )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const input_shm_t *input_shm;
++    user_handle_t current = 0;
++    NTSTATUS status;
++
++    while ((status = get_shared_input( GetCurrentThreadId(), &lock, &input_shm )) == STATUS_PENDING)
++        current = input_shm->cursor;
++    return !status && current == wine_server_user_handle( cursor );
++}
++
+ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
+ {
+     struct cursoricon_object *obj;
+@@ -115,6 +130,14 @@ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
+ 
+     TRACE( "%p\n", cursor );
+ 
++    if (cursor && ReadNoFence( &has_set_cursor ) && cursor_already_set( cursor ) &&
++        (obj = get_icon_ptr( cursor )))
++    {
++        release_user_handle_ptr( obj );
++        check_for_events( QS_INPUT );
++        return cursor;  /* unchanged: the previous cursor is the same one */
++    }
++
+     SERVER_START_REQ( set_cursor )
+     {
+         req->flags = SET_CURSOR_HANDLE;
