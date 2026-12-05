@@ -1,0 +1,546 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Cache hook chains, and skip WinEvents no hook can take.
+
+Every hooked message cost three server round trips (start_hook_chain, get_hook_info for CallNextHookEx,
+finish_hook_chain), about 8 us each. Photoshop keeps WH_CALLWNDPROC and WH_CALLWNDPROCRET hooks on its UI thread,
+so every SendMessage paid them: 120,000 of the ~370,000 requests its Layer Style dialog made while opening.
+The server now bumps hooks_serial in the queue's shared memory whenever the hooks that apply to the thread change,
+and each thread keeps the chain it last fetched while the serial stays the same. Low-level and WinEvent hooks are
+never cached.
+
+With any WinEvent hook set, every NotifyWinEvent was a round trip too (Photoshop: ~6,000 per dialog, while its only
+WinEvent hook is an out-of-context EVENT_SYSTEM_FOREGROUND one). The server also keeps, in the same shared memory,
+an event range covering every WinEvent hook that applies to the thread (it may be wider, never narrower); events
+outside it are skipped without asking.
+
+Checked: SendMessage with CALLWNDPROC+RET hooks 43.75 -> 0.93 us (Windows 10 on the same test: 5.64 us). Hook
+order, CallNextHookEx, hooks set/removed from another thread, one-shot hooks that unhook themselves (also before
+calling CallNextHookEx, and hooks that remove a later hook) and global hooks print the same as unpatched Wine;
+WinEvent delivery, ranges and WINEVENT_* flags too.
+
+A cached chain doesn't hold the server's in-use count (no start_hook_chain), so a hook that removes itself is taken
+out of the chain at once instead of only being marked, and the server then finds no next hook from it. When the
+hooks changed while a chain runs and the server has no next hook for the current one, CallNextHookEx goes on with
+the first later hook of the cached chain that still exists, which is the one a running chain would reach.
+---
+diff --git a/dlls/win32u/hook.c b/dlls/win32u/hook.c
+index b0f49e84..5d3e2d5d 100644
+--- a/dlls/win32u/hook.c
++++ b/dlls/win32u/hook.c
+@@ -72,6 +72,144 @@ BOOL is_hooked( INT id )
+     return ret;
+ }
+ 
++/* Every hooked message costs three server round trips (start_hook_chain, get_hook_info for
++ * CallNextHookEx, finish_hook_chain), around 8 us each. Photoshop keeps WH_CALLWNDPROC and WH_CALLWNDPROCRET hooks
++ * on its UI thread, and opening its Layer Style dialog sends some 20,000 messages: about 150,000 round trips, over a
++ * second of the 3 s the dialog takes. The server now bumps hooks_serial in the queue's shared memory whenever the
++ * hooks that apply to the thread change (add_queue_hook_count), so the client keeps each hook chain it fetched and
++ * reuses it, with no server call, while the serial is unchanged. Only chains of up to HOOK_CACHE_MAX hooks that all
++ * run in the calling thread are kept (no low-level hooks, no WH_WINEVENT, which filter per event and window). */
++#define HOOK_CACHE_MAX 4
++
++struct hook_cache_entry
++{
++    HHOOK  handle;
++    void  *proc;
++    BOOL   unicode;
++    WCHAR *module;   /* NULL for none */
++};
++
++struct hook_cache
++{
++    UINT64                  serial;
++    UINT                    count;
++    struct hook_cache_entry entry[HOOK_CACHE_MAX];
++};
++
++static __thread struct hook_cache *hook_cache[NB_HOOKS];
++
++static BOOL hook_cacheable( INT id )
++{
++    return id != WH_KEYBOARD_LL && id != WH_MOUSE_LL && id != WH_WINEVENT;
++}
++
++/* read the thread's hook count and hooks serial from the queue shared memory */
++static BOOL get_hooks_state( INT id, int *count, UINT64 *serial )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const queue_shm_t *queue_shm;
++    UINT status;
++
++    while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
++    {
++        *count = queue_shm->hooks_count[id - WH_MINHOOK];
++        *serial = queue_shm->hooks_serial;
++    }
++    return !status;
++}
++
++static void hook_cache_clear( struct hook_cache *cache )
++{
++    UINT i;
++    for (i = 0; i < cache->count; i++) free( cache->entry[i].module );
++    cache->count = 0;
++    cache->serial = 0;  /* serials start at 1: 0 never matches */
++}
++
++static void hook_cache_set_entry( struct hook_cache_entry *entry, HHOOK handle, void *proc, BOOL unicode,
++                                  const WCHAR *module )
++{
++    entry->handle  = handle;
++    entry->proc    = proc;
++    entry->unicode = unicode;
++    entry->module  = module && module[0] ? wcsdup( module ) : NULL;
++}
++
++/* fill the cache for a chain whose first hook start_hook_chain just returned; the rest comes from get_hook_info */
++static void hook_cache_fill( INT id, UINT64 serial, const struct win_hook_params *first, const WCHAR *first_module )
++{
++    struct hook_cache *cache = hook_cache[id - WH_MINHOOK];
++    WCHAR module[MAX_PATH];
++    HHOOK handle;
++    UINT count = 0;
++
++    if (!cache && !(cache = hook_cache[id - WH_MINHOOK] = calloc( 1, sizeof(*cache) ))) return;
++    hook_cache_clear( cache );
++
++    if (first->tid) return;  /* runs in another thread: not cached */
++    if (first->proc)
++    {
++        hook_cache_set_entry( &cache->entry[count++], first->handle, first->proc, first->next_unicode, first_module );
++        for (handle = first->handle;;)
++        {
++            BOOL ok = FALSE, end = FALSE, other_thread = FALSE;
++            void *proc = NULL;
++            BOOL unicode = FALSE;
++
++            SERVER_START_REQ( get_hook_info )
++            {
++                req->handle = wine_server_user_handle( handle );
++                req->get_next = 1;
++                req->event = EVENT_MIN;
++                wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
++                if (!wine_server_call( req ))
++                {
++                    module[wine_server_reply_size(req) / sizeof(WCHAR)] = 0;
++                    ok = TRUE;
++                    handle = wine_server_ptr_handle( reply->handle );
++                    proc = wine_server_get_ptr( reply->proc );
++                    unicode = reply->unicode;
++                    other_thread = reply->tid != 0;
++                    end = !handle;
++                }
++            }
++            SERVER_END_REQ;
++
++            if (!ok || other_thread) { hook_cache_clear( cache ); return; }
++            if (end) break;
++            if (count == HOOK_CACHE_MAX) { hook_cache_clear( cache ); return; }
++            hook_cache_set_entry( &cache->entry[count++], handle, proc, unicode, module );
++        }
++    }
++    cache->count = count;
++    cache->serial = serial;
++}
++
++/* the cached chain for id, if the hooks have not changed since it was fetched */
++static struct hook_cache *hook_cache_get( INT id, int *count )
++{
++    struct hook_cache *cache = hook_cache[id - WH_MINHOOK];
++    UINT64 serial = 0;
++
++    if (!get_hooks_state( id, count, &serial )) return NULL;
++    if (!cache || !cache->serial || cache->serial != serial) return NULL;
++    return cache;
++}
++
++/* free the thread's cached hook chains (thread_detach) */
++void cleanup_hook_cache_thread(void)
++{
++    UINT i;
++
++    for (i = 0; i < NB_HOOKS; i++)
++    {
++        if (!hook_cache[i]) continue;
++        hook_cache_clear( hook_cache[i] );
++        free( hook_cache[i] );
++        hook_cache[i] = NULL;
++    }
++}
++
+ /***********************************************************************
+  *           NtUserSetWindowsHookEx   (win32u.@)
+  */
+@@ -364,16 +502,57 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+     struct user_thread_info *thread_info = get_user_thread_info();
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
++    HHOOK rest[HOOK_CACHE_MAX];  /* cached hooks after the current one, if the chain changed while it runs */
++    UINT rest_count = 0, rest_id = 0, k;
++    BOOL found = FALSE;
+ 
+     memset( &info, 0, sizeof(info) );
+ 
++    if (thread_info->hook)
++    {
++        /* The next hook of a cached chain */
++        UINT i, j;
++
++        for (i = 0; i < NB_HOOKS; i++)
++        {
++            struct hook_cache *cache = hook_cache[i];
++            int count;
++
++            if (!cache || !cache->serial) continue;
++            for (j = 0; j < cache->count; j++) if (cache->entry[j].handle == thread_info->hook) break;
++            if (j == cache->count) continue;
++            if (!hook_cache_get( i + WH_MINHOOK, &count ))
++            {
++                /* hooks changed: ask the server below. A cached chain doesn't hold the server's in-use count
++                 * (no start_hook_chain), so a hook that removed itself before calling CallNextHookEx (the usual
++                 * one-shot pattern) is already taken out of the chain there instead of only marked, and the
++                 * server finds no next hook from it. Keep the cached hooks after it: if the server has no next
++                 * hook for the current one, the chain goes on with the first of them that still exists, which
++                 * is the one a running chain would reach (removed ones are skipped, as marked ones are). */
++                for (k = j + 1; k < cache->count; k++) rest[rest_count++] = cache->entry[k].handle;
++                rest_id = i + WH_MINHOOK;
++                break;
++            }
++            if (j + 1 == cache->count) return 0;  /* end of the chain */
++            info.handle       = cache->entry[j + 1].handle;
++            info.id           = i + WH_MINHOOK;
++            info.proc         = cache->entry[j + 1].proc;
++            info.next_unicode = cache->entry[j + 1].unicode;
++            info.code   = code;
++            info.wparam = wparam;
++            info.lparam = lparam;
++            info.prev_unicode = thread_info->hook_unicode;
++            return call_hook( &info, cache->entry[j + 1].module, 0, 0, FALSE );
++        }
++    }
++
+     SERVER_START_REQ( get_hook_info )
+     {
+         req->handle = wine_server_user_handle( thread_info->hook );
+         req->get_next = 1;
+         req->event = EVENT_MIN;
+         wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
+-        if (!wine_server_call_err( req ))
++        if (rest_id ? !wine_server_call( req ) : !wine_server_call_err( req ))
+         {
+             module[wine_server_reply_size(req) / sizeof(WCHAR)] = 0;
+             info.handle       = wine_server_ptr_handle( reply->handle );
+@@ -382,10 +561,37 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
+             info.tid          = reply->tid;
+             info.proc         = wine_server_get_ptr( reply->proc );
+             info.next_unicode = reply->unicode;
++            /* with the chain changed, "no next hook" can also mean the current hook was unlinked */
++            found = !rest_id || info.handle;
+         }
+     }
+     SERVER_END_REQ;
+ 
++    /* the current hook is gone or unlinked (see above): next cached hook that still exists */
++    for (k = 0; !found && k < rest_count; k++)
++    {
++        SERVER_START_REQ( get_hook_info )
++        {
++            req->handle = wine_server_user_handle( rest[k] );
++            req->get_next = 0;
++            req->event = EVENT_MIN;
++            wine_server_set_reply( req, module, sizeof(module) - sizeof(WCHAR) );
++            if (!wine_server_call( req ) && reply->proc)
++            {
++                module[wine_server_reply_size(req) / sizeof(WCHAR)] = 0;
++                info.handle       = wine_server_ptr_handle( reply->handle );
++                info.id           = reply->id;
++                info.pid          = reply->pid;
++                info.tid          = reply->tid;
++                info.proc         = wine_server_get_ptr( reply->proc );
++                info.next_unicode = reply->unicode;
++                found = TRUE;
++            }
++        }
++        SERVER_END_REQ;
++    }
++    if (rest_id && !found) return 0;  /* nothing left in this chain */
++
+     info.code   = code;
+     info.wparam = wparam;
+     info.lparam = lparam;
+@@ -432,10 +638,38 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+     struct win_hook_params info;
+     WCHAR module[MAX_PATH];
+     DWORD_PTR ret;
++    UINT64 cache_serial = 0;
++    int cache_count;
++    BOOL started = FALSE;
+ 
+     user_check_not_lock();
+ 
+-    if (!is_hooked( id ))
++    if (hook_cacheable( id ))
++    {
++        struct hook_cache *cache;
++        int count = 1;
++
++        if ((cache = hook_cache_get( id, &count )) || !count)
++        {
++            if (!count || !cache->count)
++            {
++                TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
++                return 0;
++            }
++            /* Same chain as last time, no server call */
++            memset( &info, 0, sizeof(info) );
++            info.prev_unicode = TRUE;
++            info.id           = id;
++            info.handle       = cache->entry[0].handle;
++            info.proc         = cache->entry[0].proc;
++            info.next_unicode = cache->entry[0].unicode;
++            info.code   = code;
++            info.wparam = wparam;
++            info.lparam = lparam;
++            return call_hook( &info, cache->entry[0].module, lparam_size, message_size, ansi );
++        }
++    }
++    else if (!is_hooked( id ))
+     {
+         TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );
+         return 0;
+@@ -445,6 +679,8 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+     info.prev_unicode = TRUE;
+     info.id = id;
+ 
++    if (hook_cacheable( id ) && !get_hooks_state( id, &cache_count, &cache_serial )) cache_serial = 0;
++
+     SERVER_START_REQ( start_hook_chain )
+     {
+         req->id = info.id;
+@@ -458,9 +694,11 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
+             info.tid          = reply->tid;
+             info.proc         = wine_server_get_ptr( reply->proc );
+             info.next_unicode = reply->unicode;
++            started = TRUE;
+         }
+     }
+     SERVER_END_REQ;
++    if (started && cache_serial) hook_cache_fill( id, cache_serial, &info, module );
+     if (!info.tid && !info.proc) return 0;
+ 
+     info.code   = code;
+@@ -550,6 +788,28 @@ BOOL WINAPI NtUserUnhookWinEvent( HWINEVENTHOOK handle )
+     return ret;
+ }
+ 
++/* With any WinEvent hook set, every NotifyWinEvent was a server round trip
++ * (start_hook_chain, then finish_hook_chain when a hook took it). Photoshop sends some 6,000 while its Layer Style
++ * dialog opens (name and state changes of its controls), and its only WinEvent hook is an out-of-context one for
++ * EVENT_SYSTEM_FOREGROUND: every call came back with no hook. The server posts out-of-context events as a side
++ * effect of start_hook_chain, so a "no hook" answer cannot be cached; instead the server keeps in the queue's shared
++ * memory a range covering the events of every WinEvent hook that applies to the thread (it may be wider, never
++ * narrower), and an event outside it is skipped here, as the server would match no hook for it. */
++static BOOL winevent_in_range( DWORD event )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const queue_shm_t *queue_shm;
++    UINT status, min = 0, max = ~0u;
++
++    while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
++    {
++        min = queue_shm->winevent_min;
++        max = queue_shm->winevent_max;
++    }
++    if (status) return TRUE;
++    return event >= min && event <= max;
++}
++
+ /***********************************************************************
+  *           NtUserNotifyWinEvent   (win32u.@)
+  */
+@@ -576,6 +836,12 @@ void WINAPI NtUserNotifyWinEvent( DWORD event, HWND hwnd, LONG object_id, LONG c
+         return;
+     }
+ 
++    if (!winevent_in_range( event ))
++    {
++        TRACE( "skipping hook, no WinEvent hook takes event %04x\n", event );
++        return;
++    }
++
+     info.event     = event;
+     info.hwnd      = hwnd;
+     info.object_id = object_id;
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index fd706acd..6b001c24 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -7594,6 +7594,7 @@ static void thread_detach(void)
+ 
+     cleanup_imm_thread();
+     cleanup_opengl_thread();
++    cleanup_hook_cache_thread();
+     NtClose( thread_info->server_queue );
+     if (thread_info->idle_event) NtClose( thread_info->idle_event );
+     free( thread_info->session_data );
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index d9377815..e4e9c0cd 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -85,6 +85,7 @@ extern LRESULT call_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam,
+ extern LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam,
+                                    size_t lparam_size, size_t message_size, BOOL ansi );
+ extern BOOL is_hooked( INT id );
++extern void cleanup_hook_cache_thread(void);
+ 
+ /* imm.c */
+ extern void cleanup_imm_thread(void);
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 1f6bf3a6..0183e78a 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1016,6 +1016,9 @@ typedef volatile struct
+     unsigned int         changed_bits;
+     unsigned int         internal_bits;
+     int                  hooks_count[NB_HOOKS];
++    unsigned __int64     hooks_serial;
++    unsigned int         winevent_min;
++    unsigned int         winevent_max;
+ } queue_shm_t;
+ 
+ typedef volatile struct
+@@ -7220,6 +7223,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 966
++#define SERVER_PROTOCOL_VERSION 967
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/hook.c b/server/hook.c
+index 0a722296..1f238fca 100644
+--- a/server/hook.c
++++ b/server/hook.c
+@@ -153,11 +153,15 @@ static struct hook *add_hook( struct desktop *desktop, struct process *process,
+     if (thread) thread->desktop_users++;
+ 
+     if (!global)
++    {
+         add_queue_hook_count( hook->thread, index, 1 );
++        if (index == WH_WINEVENT - WH_MINHOOK) add_queue_winevent_range( hook->thread, event_min, event_max );
++    }
+     else LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
+     {
+         if (!run_hook_in_thread( hook, thread )) continue;
+         add_queue_hook_count( thread, index, 1 );
++        if (index == WH_WINEVENT - WH_MINHOOK) add_queue_winevent_range( thread, event_min, event_max );
+     }
+ 
+     return hook;
+@@ -322,6 +326,8 @@ void add_desktop_hook_count( struct desktop *desktop, struct thread *thread, int
+         {
+             if (!run_hook_in_thread( hook, thread )) continue;
+             add_queue_hook_count( thread, hook->index, count );
++            if (count > 0 && hook->index == WH_WINEVENT - WH_MINHOOK)
++                add_queue_winevent_range( thread, hook->event_min, hook->event_max );
+         }
+     }
+ }
+diff --git a/server/protocol.def b/server/protocol.def
+index 744551ac..2268ff0d 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1032,6 +1032,9 @@ typedef volatile struct
+     unsigned int         changed_bits;     /* changed wakeup bits */
+     unsigned int         internal_bits;    /* internal queue bits */
+     int                  hooks_count[NB_HOOKS];  /* active hooks count */
++    unsigned __int64     hooks_serial;     /* changes whenever the hooks that apply to the thread change */
++    unsigned int         winevent_min;     /* lowest event a WH_WINEVENT hook of the thread may take */
++    unsigned int         winevent_max;     /* highest one; below winevent_min when there is none */
+ } queue_shm_t;
+ 
+ typedef volatile struct
+diff --git a/server/queue.c b/server/queue.c
+index 165744ef..a4af79ff 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -257,6 +257,14 @@ static struct thread_input *create_thread_input( struct desktop *desktop )
+ }
+ 
+ /* create a message queue object */
++/* hooks_serial values are unique across all queues, so a client that cached a hook chain
++ * for one queue never mistakes a recreated queue for the same state */
++static unsigned __int64 next_hooks_serial(void)
++{
++    static unsigned __int64 serial;
++    return ++serial;
++}
++
+ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_input *input )
+ {
+     struct thread_input *new_input = NULL;
+@@ -302,6 +310,9 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
+         SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
+         {
+             memset( (void *)shared->hooks_count, 0, sizeof(shared->hooks_count) );
++            shared->hooks_serial = next_hooks_serial();
++            shared->winevent_min = 1;  /* no WinEvent hook */
++            shared->winevent_max = 0;
+             shared->access_time = monotonic_time;
+             shared->wake_mask = 0;
+             shared->wake_bits = 0;
+@@ -694,12 +705,41 @@ void add_queue_hook_count( struct thread *thread, unsigned int index, int count
+     SHARED_WRITE_BEGIN( thread->queue->shared, queue_shm_t )
+     {
+         shared->hooks_count[index] += count;
++        shared->hooks_serial = next_hooks_serial();
++        if (index == WH_WINEVENT - WH_MINHOOK && !shared->hooks_count[index])
++        {
++            shared->winevent_min = 1;  /* the last WinEvent hook is gone */
++            shared->winevent_max = 0;
++        }
+     }
+     SHARED_WRITE_END;
+ 
+     assert( thread->queue->shared->hooks_count[index] >= 0 );
+ }
+ 
++/* Widen the range of events the thread's WinEvent hooks may take. Called next to every
++ * add_queue_hook_count( +1 ) of a WH_WINEVENT hook, so the range always covers every hook that applies to the
++ * thread; it only narrows (to empty) when the last one goes, so it may be wider than needed, never narrower. */
++void add_queue_winevent_range( struct thread *thread, int event_min, int event_max )
++{
++    if (!thread->queue) return;
++
++    SHARED_WRITE_BEGIN( thread->queue->shared, queue_shm_t )
++    {
++        if (shared->winevent_min > shared->winevent_max)
++        {
++            shared->winevent_min = event_min;
++            shared->winevent_max = event_max;
++        }
++        else
++        {
++            if ((unsigned int)event_min < shared->winevent_min) shared->winevent_min = event_min;
++            if ((unsigned int)event_max > shared->winevent_max) shared->winevent_max = event_max;
++        }
++    }
++    SHARED_WRITE_END;
++}
++
+ /* check the queue status */
+ static inline int get_queue_status( struct msg_queue *queue )
+ {
+diff --git a/server/user.h b/server/user.h
+index f1a1f07d..2d5d08c1 100644
+--- a/server/user.h
++++ b/server/user.h
+@@ -116,6 +116,7 @@ extern void free_msg_queue( struct thread *thread );
+ extern struct hook_table *get_queue_hooks( struct thread *thread );
+ extern void set_queue_hooks( struct thread *thread, struct hook_table *hooks );
+ extern void add_queue_hook_count( struct thread *thread, unsigned int index, int count );
++extern void add_queue_winevent_range( struct thread *thread, int event_min, int event_max );
+ extern void inc_queue_paint_count( struct thread *thread, int incr );
+ extern void queue_cleanup_window( struct thread *thread, user_handle_t win );
+ extern int init_thread_queue( struct thread *thread );

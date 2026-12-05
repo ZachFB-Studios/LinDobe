@@ -1,0 +1,242 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Cache GetProp results while the window's properties are unchanged.
+
+GetProp was a server round trip (about 8 us) every time. Photoshop's window procedures read a property on most
+messages: some 20,000 reads per Layer Style open. The server now stores props_serial in the window's shared memory
+and changes it on every SetProp and RemoveProp of that window (serials are unique across windows, so a recycled
+handle never matches), and each thread caches the values it read (1024 sets of 2) keyed by window and atom or
+name (names up to 63 characters). Storing the value a property already has no longer changes the serial
+(Photoshop re-stores some keys hundreds of times).
+
+Checked: GetProp by name 8.38 -> 0.10 us, by atom 7.20 -> 0.09 us (Windows 10: 2.05 / 0.61 us). Values set from
+another thread, removed properties, atom vs string keys, case-insensitive names, long names, 5,000 keys on two
+windows and destroyed windows print the same as unpatched Wine and as Windows.
+---
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 6b001c24..0051aead 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -7595,6 +7595,7 @@ static void thread_detach(void)
+     cleanup_imm_thread();
+     cleanup_opengl_thread();
+     cleanup_hook_cache_thread();
++    cleanup_prop_cache_thread();
+     NtClose( thread_info->server_queue );
+     if (thread_info->idle_event) NtClose( thread_info->idle_event );
+     free( thread_info->session_data );
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index e4e9c0cd..50a3f49f 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -86,6 +86,7 @@ extern LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lpara
+                                    size_t lparam_size, size_t message_size, BOOL ansi );
+ extern BOOL is_hooked( INT id );
+ extern void cleanup_hook_cache_thread(void);
++extern void cleanup_prop_cache_thread(void);
+ 
+ /* imm.c */
+ extern void cleanup_imm_thread(void);
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 11355b43..f24cf707 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1864,18 +1864,104 @@ int get_window_pixel_format( HWND hwnd )
+  * NOTE Native allows only ATOMs as the second argument. We allow strings
+  *      to save extra server call in GetPropW.
+  */
++/* GetProp was a server round trip (about 8 us) every time. Photoshop's window procedures read
++ * a property on most messages, some 20,000 reads while its Layer Style dialog opens. The server now changes
++ * props_serial in the window's shared memory on every SetProp and RemoveProp of that window, so each thread keeps
++ * the values it read, keyed by window and atom or name, and reuses one while the window's serial is unchanged. */
++/* 1024 sets of 2 (~320 KB, only in threads that read properties): 256 direct-mapped slots thrashed on
++ * Photoshop's ~1,500 keys per dialog. */
++#define PROP_CACHE_SETS 1024
++#define PROP_CACHE_WAYS 2
++#define PROP_CACHE_NAME 64   /* Photoshop's own keys run to 46 characters */
++
++struct prop_cache_entry
++{
++    HWND      hwnd;
++    UINT64    serial;
++    ULONG_PTR data;
++    WORD      atom;                      /* 0 when looked up by name */
++    WCHAR     name[PROP_CACHE_NAME];
++};
++
++static __thread struct prop_cache_entry *prop_cache;
++
++void cleanup_prop_cache_thread(void)
++{
++    free( prop_cache );
++    prop_cache = NULL;
++}
++
++static BOOL get_props_serial( HWND hwnd, UINT64 *serial )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const window_shm_t *window_shm;
++    NTSTATUS status;
++
++    while ((status = get_shared_window( hwnd, &lock, &window_shm )) == STATUS_PENDING)
++        *serial = window_shm->props_serial;
++    return !status;
++}
++
+ HANDLE WINAPI NtUserGetProp( HWND hwnd, const WCHAR *str )
+ {
++    struct prop_cache_entry *entry = NULL;
+     ULONG_PTR ret = 0;
++    UINT64 serial = 0;
++    BOOL ok;
++
++    if (get_props_serial( hwnd, &serial ) && serial &&
++        (prop_cache || (prop_cache = calloc( PROP_CACHE_SETS * PROP_CACHE_WAYS, sizeof(*prop_cache) ))))
++    {
++        UINT hash = (UINT)(ULONG_PTR)hwnd * 0x9e3779b1;
++        size_t len = 0;
++
++        if (IS_INTRESOURCE(str)) hash ^= LOWORD(str) * 0x85ebca6b;
++        else if ((len = lstrlenW( str )) < PROP_CACHE_NAME)
++        {
++            size_t i;
++            for (i = 0; i < len; i++) hash = (hash ^ str[i]) * 0x01000193;
++        }
++        if (IS_INTRESOURCE(str) || len < PROP_CACHE_NAME)
++        {
++            struct prop_cache_entry *set = &prop_cache[((hash ^ (hash >> 16)) % PROP_CACHE_SETS) * PROP_CACHE_WAYS];
++            int way;
++
++            for (way = 0; way < PROP_CACHE_WAYS; way++)
++            {
++                entry = &set[way];
++                if (entry->hwnd == hwnd && entry->serial == serial &&
++                    (IS_INTRESOURCE(str) ? entry->atom == LOWORD(str)
++                                         : !entry->atom && !wcscmp( entry->name, str )))
++                {
++                    if (way) { struct prop_cache_entry tmp = set[0]; set[0] = *entry; *entry = tmp; }
++                    return (HANDLE)set[0].data;
++                }
++            }
++            /* miss: the most recent entry moves to the second way, the new one goes first */
++            memmove( &set[1], &set[0], (PROP_CACHE_WAYS - 1) * sizeof(*set) );
++            entry = &set[0];
++            entry->hwnd = 0;
++        }
++    }
+ 
+     SERVER_START_REQ( get_window_property )
+     {
+         req->window = wine_server_user_handle( hwnd );
+         if (IS_INTRESOURCE(str)) req->atom = LOWORD(str);
+         else wine_server_add_data( req, str, lstrlenW(str) * sizeof(WCHAR) );
+-        if (!wine_server_call_err( req )) ret = reply->data;
++        if ((ok = !wine_server_call_err( req ))) ret = reply->data;
+     }
+     SERVER_END_REQ;
++
++    if (entry && ok)
++    {
++        /* serial was read before the request: a change in between leaves an entry that never matches */
++        entry->hwnd   = hwnd;
++        entry->serial = serial;
++        entry->data   = ret;
++        if (IS_INTRESOURCE(str)) { entry->atom = LOWORD(str); entry->name[0] = 0; }
++        else { entry->atom = 0; wcscpy( entry->name, str ); }
++    }
+     return (HANDLE)ret;
+ }
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 0183e78a..c0ac879b 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1083,6 +1083,7 @@ typedef volatile struct
+     data_size_t          private_size;
+     data_size_t          extra_size;
+     struct window_info   info;
++    unsigned __int64     props_serial;
+     char                 extra[];
+ } window_shm_t;
+ 
+@@ -7223,6 +7224,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 967
++#define SERVER_PROTOCOL_VERSION 968
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 2268ff0d..4707dad4 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1099,6 +1099,7 @@ typedef volatile struct
+     data_size_t          private_size;     /* length of private extra bytes range */
+     data_size_t          extra_size;       /* size of the extra info */
+     struct window_info   info;             /* window info (GWLP_*) */
++    unsigned __int64     props_serial;     /* changes whenever a window property is set or removed */
+     char                 extra[];          /* extra bytes storage */
+ } window_shm_t;
+ 
+diff --git a/server/window.c b/server/window.c
+index f06b02d7..23d4a15b 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -483,6 +483,23 @@ static int add_handle_to_array( struct user_handle_array *array, user_handle_t h
+ }
+ 
+ /* set a window property */
++/* props_serial values are unique across all windows, and change on every SetProp and
++ * RemoveProp, so a client may keep the values it read while the serial of the window is unchanged */
++static unsigned __int64 next_props_serial(void)
++{
++    static unsigned __int64 serial;
++    return ++serial;
++}
++
++static void bump_props_serial( struct window *win )
++{
++    SHARED_WRITE_BEGIN( win->shared, window_shm_t )
++    {
++        shared->props_serial = next_props_serial();
++    }
++    SHARED_WRITE_END;
++}
++
+ static void set_property( struct window *win, atom_t atom, lparam_t data, enum property_type type )
+ {
+     struct atom_table *table = get_global_atom_table();
+@@ -499,6 +516,9 @@ static void set_property( struct window *win, atom_t atom, lparam_t data, enum p
+         }
+         if (win->properties[i].atom == atom)
+         {
++            /* same value again (Photoshop re-stores some keys hundreds of times): cached reads stay valid */
++            if (win->properties[i].data == data && win->properties[i].type == type) return;
++            bump_props_serial( win );
+             win->properties[i].type = type;
+             win->properties[i].data = data;
+             return;
+@@ -506,6 +526,7 @@ static void set_property( struct window *win, atom_t atom, lparam_t data, enum p
+     }
+ 
+     /* need to add an entry */
++    bump_props_serial( win );
+     if (type == PROP_TYPE_STRING && !grab_atom( table, atom )) return;
+     if (free == -1)
+     {
+@@ -542,6 +563,7 @@ static lparam_t remove_property( struct window *win, atom_t atom )
+         if (prop->type == PROP_TYPE_FREE) continue;
+         if (prop->atom == atom)
+         {
++            bump_props_serial( win );
+             if (prop->type == PROP_TYPE_STRING) release_atom( table, atom );
+             prop->type = PROP_TYPE_FREE;
+             return prop->data;
+@@ -708,6 +730,7 @@ static struct window *create_window( struct window *parent, struct window *owner
+         memset( (void *)shared->extra, 0, extra_size );
+         shared->info.wndproc    = get_class_wndproc( win->class, &ansi );
+         shared->ansi            = ansi;
++        shared->props_serial    = next_props_serial();
+     }
+     SHARED_WRITE_END;
+ 

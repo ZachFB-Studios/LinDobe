@@ -1,0 +1,32 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Skip the server and driver when WM_SETTEXT sets the same text.
+
+Photoshop sets the text its controls already have thousands of times per dialog (3,036 of 3,609 calls). The
+request and the driver call are now skipped when the text is identical; WM_SETTEXT still returns TRUE and the
+EVENT_OBJECT_NAMECHANGE event and caption repaint still happen.
+
+Checked: GetWindowText, InternalGetWindowText, empty and NULL text and the NAMECHANGE count print the same as
+unpatched Wine.
+---
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index a88304fa..543f78ac 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -312,6 +312,17 @@ static BOOL set_window_text( HWND hwnd, const void *text, BOOL ansi )
+         return FALSE;
+     }
+ 
++    /* Photoshop sets the same text again thousands of times per dialog (3,036 of 3,609).
++     * Skip the server request and the driver call when nothing changes; WM_SETTEXT still returns TRUE, so
++     * the NAMECHANGE WinEvent and the caption repaint happen as before. */
++    if (win != WND_OTHER_PROCESS && win != WND_DESKTOP &&
++        str && win->text && !wcscmp( str, win->text ))
++    {
++        release_win_ptr( win );
++        free( str );
++        return TRUE;
++    }
++
+     free( win->text );
+     win->text = str;
+     SERVER_START_REQ( set_window_text )

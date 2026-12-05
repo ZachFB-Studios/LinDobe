@@ -1,0 +1,240 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Raise the activated window only when something visible is above it.
+
+set_active_window raises the foreground window to HWND_TOP whenever any window is above it (LinDobe's fix for
+canvases that ignored clicks). Photoshop calls SetActiveWindow on its already-active main window 760-980 times per
+Layer Style open, and its 13 owned palettes are always above it, so each call was a full SetWindowPos that changed
+nothing. A new server request, get_window_raise_needed, answers in one round trip whether a visible window that is
+neither owned by it (owned windows stay above their owner) nor topmost sits above it.
+
+Note: this adds a server request (protocol change). Not tested separately: the case the raise was added for
+(another process's window above the active one); the server answers "needed" for any visible window it can't
+show is owned by the active window or topmost, so that case still raises.
+Checked: the z-order/activation test prints the same as unpatched Wine.
+---
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 1f702832..e1ccca36 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2126,6 +2126,24 @@ static HWND set_focus_window( HWND hwnd )
+     return previous;
+ }
+ 
++/* The raise below is a no-op when every window above hwnd is one it owns (owned
++ * windows stay above their owner, so SetWindowPos( HWND_TOP ) puts them back on top) or a topmost window
++ * (HWND_TOP does not go above those) while hwnd is not topmost, or hidden. Photoshop re-activates its main window
++ * hundreds of times per dialog with ~13 owned palettes above it; each raise was a full SetWindowPos. */
++static BOOL active_window_needs_raise( HWND hwnd )
++{
++    BOOL need = TRUE;
++
++    /* one request: asking per window above cost two requests each for other processes' hidden windows */
++    SERVER_START_REQ( get_window_raise_needed )
++    {
++        req->handle = wine_server_user_handle( hwnd );
++        if (!wine_server_call( req )) need = reply->needed;
++    }
++    SERVER_END_REQ;
++    return need;
++}
++
+ /*******************************************************************
+  *		set_active_window
+  */
+@@ -2254,7 +2272,7 @@ done:
+      * screen, was above it here. Also when the thread's active window did not change (the window manager
+      * switched back to it), hence here; only when some window is above it. */
+     if (hwnd && hwnd == NtUserGetForegroundWindow() && NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window() &&
+-        (get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE) && get_window_relative( hwnd, GW_HWNDPREV ))
++        (get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE) && active_window_needs_raise( hwnd ))
+         NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+     if (hwnd)
+     {
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index c0ac879b..3ffbabc2 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -3772,6 +3772,20 @@ struct get_window_tree_reply
+ };
+ 
+ 
++
++struct get_window_raise_needed_request
++{
++    struct request_header __header;
++    user_handle_t  handle;
++};
++struct get_window_raise_needed_reply
++{
++    struct reply_header __header;
++    int            needed;
++    char __pad_12[4];
++};
++
++
+ struct set_window_pos_request
+ {
+     struct request_header __header;
+@@ -6437,6 +6451,7 @@ enum request
+     REQ_get_class_windows,
+     REQ_get_window_children_from_point,
+     REQ_get_window_tree,
++    REQ_get_window_raise_needed,
+     REQ_set_window_pos,
+     REQ_get_window_rectangles,
+     REQ_get_window_text,
+@@ -6754,6 +6769,7 @@ union generic_request
+     struct get_class_windows_request get_class_windows_request;
+     struct get_window_children_from_point_request get_window_children_from_point_request;
+     struct get_window_tree_request get_window_tree_request;
++    struct get_window_raise_needed_request get_window_raise_needed_request;
+     struct set_window_pos_request set_window_pos_request;
+     struct get_window_rectangles_request get_window_rectangles_request;
+     struct get_window_text_request get_window_text_request;
+@@ -7069,6 +7085,7 @@ union generic_reply
+     struct get_class_windows_reply get_class_windows_reply;
+     struct get_window_children_from_point_reply get_window_children_from_point_reply;
+     struct get_window_tree_reply get_window_tree_reply;
++    struct get_window_raise_needed_reply get_window_raise_needed_reply;
+     struct set_window_pos_reply set_window_pos_reply;
+     struct get_window_rectangles_reply get_window_rectangles_reply;
+     struct get_window_text_reply get_window_text_reply;
+@@ -7224,6 +7241,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 968
++#define SERVER_PROTOCOL_VERSION 969
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 4707dad4..323a8cae 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2818,6 +2818,14 @@ enum message_type
+     user_handle_t  last_child;    /* last child */
+ @END
+ 
++
++/* Would SetWindowPos( HWND_TOP ) change anything a user can see? */
++@REQ(get_window_raise_needed)
++    user_handle_t  handle;        /* handle to the window */
++@REPLY
++    int            needed;        /* a visible window above is neither owned by it nor topmost */
++@END
++
+ /* Set the position and Z order of a window */
+ @REQ(set_window_pos)
+     unsigned short swp_flags;     /* SWP_* flags */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index c362efee..a91316eb 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -164,6 +164,7 @@ DECL_HANDLER(get_window_list);
+ DECL_HANDLER(get_class_windows);
+ DECL_HANDLER(get_window_children_from_point);
+ DECL_HANDLER(get_window_tree);
++DECL_HANDLER(get_window_raise_needed);
+ DECL_HANDLER(set_window_pos);
+ DECL_HANDLER(get_window_rectangles);
+ DECL_HANDLER(get_window_text);
+@@ -478,6 +479,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_get_class_windows,
+     (req_handler)req_get_window_children_from_point,
+     (req_handler)req_get_window_tree,
++    (req_handler)req_get_window_raise_needed,
+     (req_handler)req_set_window_pos,
+     (req_handler)req_get_window_rectangles,
+     (req_handler)req_get_window_text,
+@@ -1589,6 +1591,10 @@ C_ASSERT( offsetof(struct get_window_tree_reply, last_sibling) == 28 );
+ C_ASSERT( offsetof(struct get_window_tree_reply, first_child) == 32 );
+ C_ASSERT( offsetof(struct get_window_tree_reply, last_child) == 36 );
+ C_ASSERT( sizeof(struct get_window_tree_reply) == 40 );
++C_ASSERT( offsetof(struct get_window_raise_needed_request, handle) == 12 );
++C_ASSERT( sizeof(struct get_window_raise_needed_request) == 16 );
++C_ASSERT( offsetof(struct get_window_raise_needed_reply, needed) == 8 );
++C_ASSERT( sizeof(struct get_window_raise_needed_reply) == 16 );
+ C_ASSERT( offsetof(struct set_window_pos_request, swp_flags) == 12 );
+ C_ASSERT( offsetof(struct set_window_pos_request, paint_flags) == 14 );
+ C_ASSERT( offsetof(struct set_window_pos_request, handle) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 67a943df..7e8eb1dc 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -1869,6 +1869,16 @@ static void dump_get_window_tree_reply( const struct get_window_tree_reply *req
+     fprintf( stderr, ", last_child=%08x", req->last_child );
+ }
+ 
++static void dump_get_window_raise_needed_request( const struct get_window_raise_needed_request *req )
++{
++    fprintf( stderr, " handle=%08x", req->handle );
++}
++
++static void dump_get_window_raise_needed_reply( const struct get_window_raise_needed_reply *req )
++{
++    fprintf( stderr, " needed=%d", req->needed );
++}
++
+ static void dump_set_window_pos_request( const struct set_window_pos_request *req )
+ {
+     fprintf( stderr, " swp_flags=%04x", req->swp_flags );
+@@ -3713,6 +3723,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_class_windows_request,
+     (dump_func)dump_get_window_children_from_point_request,
+     (dump_func)dump_get_window_tree_request,
++    (dump_func)dump_get_window_raise_needed_request,
+     (dump_func)dump_set_window_pos_request,
+     (dump_func)dump_get_window_rectangles_request,
+     (dump_func)dump_get_window_text_request,
+@@ -4027,6 +4038,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_class_windows_reply,
+     (dump_func)dump_get_window_children_from_point_reply,
+     (dump_func)dump_get_window_tree_reply,
++    (dump_func)dump_get_window_raise_needed_reply,
+     (dump_func)dump_set_window_pos_reply,
+     (dump_func)dump_get_window_rectangles_reply,
+     (dump_func)dump_get_window_text_reply,
+@@ -4341,6 +4353,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "get_class_windows",
+     "get_window_children_from_point",
+     "get_window_tree",
++    "get_window_raise_needed",
+     "set_window_pos",
+     "get_window_rectangles",
+     "get_window_text",
+diff --git a/server/window.c b/server/window.c
+index 23d4a15b..000363b1 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -2731,6 +2731,31 @@ DECL_HANDLER(get_window_tree)
+ }
+ 
+ 
++/* The window is already on top as far as anything visible goes when every
++ * visible sibling above it is owned by it (owned windows stay above their owner) or topmost while it is not */
++DECL_HANDLER(get_window_raise_needed)
++{
++    struct window *ptr, *owner, *win = get_window( req->handle );
++    int depth;
++
++    if (!win) return;
++    reply->needed = 0;
++    if (!win->parent || !win->is_linked) return;
++    for (ptr = get_prev_window( win ); ptr; ptr = get_prev_window( ptr ))
++    {
++        if (!(ptr->style & WS_VISIBLE)) continue;
++        if (!(win->ex_style & WS_EX_TOPMOST) && (ptr->ex_style & WS_EX_TOPMOST)) continue;
++        for (owner = ptr, depth = 0; owner && owner->owner != win->handle && depth < 64; depth++)
++            owner = get_user_object( owner->owner, NTUSER_OBJ_WINDOW );
++        if (!owner || owner->owner != win->handle)
++        {
++            reply->needed = 1;
++            return;
++        }
++    }
++}
++
++
+ /* set the position and Z order of a window */
+ DECL_HANDLER(set_window_pos)
+ {

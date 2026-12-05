@@ -1,0 +1,68 @@
+From: ZachFB-Studios
+Subject: [PATCH] winex11.drv: Find the visible window above from one window list in sync_window_position.
+
+sync_window_position asked the server for GW_HWNDPREV once per window while it skipped hidden ones. Photoshop keeps
+many hidden top-level windows, so one restack cost dozens of requests. One list fetch now finds the first visible
+window above; if the list no longer contains the window the old walk is used.
+
+Checked: the z-order test prints the same as unpatched Wine; the five Adobe apps above start, draw and close
+normally.
+---
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index cbe8ff99..fc38c99a 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -2325,6 +2325,44 @@ void make_window_embedded( struct x11drv_win_data *data )
+  *
+  * Synchronize the X window position with the Windows one
+  */
++/* sync_window_position looked for the first visible window above this one by asking the
++ * server for GW_HWNDPREV once per window, skipping hidden ones. Photoshop keeps many hidden top-level windows, so
++ * each z-order change of one of its windows walked chains of up to 15 hidden windows: opening its Layer Style dialog
++ * made some 14,500 such calls. When the window right above is hidden, the siblings are now fetched with one list
++ * request and scanned locally (the style comes from shared memory); the answer is the same, the old walk runs if the
++ * list doesn't match (the z-order changed in between). */
++/* first visible sibling above hwnd, starting at prev (the sibling right above it); prev itself if the list fails,
++ * so the caller's walk finishes the search */
++static HWND find_visible_prev( HWND hwnd, HWND prev )
++{
++    HWND first = 0, *list = NULL, ret = prev;
++    ULONG count = 128;
++    NTSTATUS status;
++    int i, pos = -1;
++
++    /* top-level windows: the desktop's list; others: the siblings, starting from the first one */
++    if (NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow() &&
++        !(first = NtUserGetWindowRelative( hwnd, GW_HWNDFIRST )))
++        return prev;
++    for (;;)
++    {
++        if (!(list = malloc( count * sizeof(*list) ))) return prev;
++        status = NtUserBuildHwndList( 0, first, FALSE, FALSE, 0, count, list, &count );
++        if (!status) break;
++        free( list );
++        if (status != STATUS_BUFFER_TOO_SMALL) return prev;
++    }
++
++    for (i = 0; list[i] != HWND_BOTTOM; i++) if (list[i] == prev) { pos = i; break; }
++    if (pos >= 0 && list[pos + 1] == hwnd)  /* the list matches what GW_HWNDPREV said */
++    {
++        for (i = pos; i >= 0; i--) if (NtUserGetWindowLongW( list[i], GWL_STYLE ) & WS_VISIBLE) break;
++        ret = i >= 0 ? list[i] : 0;
++    }
++    free( list );
++    return ret;
++}
++
+ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags, const struct window_rects *old_rects )
+ {
+     DWORD style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
+@@ -2338,6 +2376,8 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags,
+     {
+         /* find window that this one must be after */
+         HWND prev = NtUserGetWindowRelative( data->hwnd, GW_HWNDPREV );
++        if (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
++            prev = find_visible_prev( data->hwnd, prev );
+         while (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
+             prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
+         if (!prev) above = TRUE;  /* top child */

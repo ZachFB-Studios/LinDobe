@@ -1,0 +1,54 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Don't send redraws of hidden windows to the server.
+
+The server ignores RedrawWindow for a window that is not visible (is_visible), so the client no longer asks when
+its own window data already shows the window or one of its ancestors hidden. Photoshop invalidates hundreds of
+hidden child windows while it builds a dialog (~3,000 requests per Layer Style open).
+
+Checked: RedrawWindow/InvalidateRect results and update regions of hidden windows, hidden parents and invalid
+handles print the same as unpatched Wine.
+---
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 7127022b..77f68fd2 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1697,6 +1697,28 @@ static HRGN get_update_region( HWND hwnd, UINT *flags, HWND *child )
+  *
+  * Redraw part of a window.
+  */
++/* TRUE only when this process's own window data shows hwnd or an ancestor without WS_VISIBLE */
++static BOOL is_window_hidden_locally( HWND hwnd )
++{
++    HWND desktop = get_desktop_window(), parent;
++    int depth;
++    WND *win;
++
++    for (depth = 0; hwnd && hwnd != desktop && depth < 256; depth++)
++    {
++        if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
++        if (!(win->dwStyle & WS_VISIBLE))
++        {
++            release_win_ptr( win );
++            return TRUE;
++        }
++        parent = win->parent;
++        release_win_ptr( win );
++        hwnd = parent;
++    }
++    return FALSE;
++}
++
+ static BOOL redraw_window_rects( HWND hwnd, UINT flags, const RECT *rects, UINT count )
+ {
+     BOOL ret;
+@@ -1704,6 +1726,10 @@ static BOOL redraw_window_rects( HWND hwnd, UINT flags, const RECT *rects, UINT
+     if (!(flags & (RDW_INVALIDATE|RDW_VALIDATE|RDW_INTERNALPAINT|RDW_NOINTERNALPAINT)))
+         return TRUE;  /* nothing to do */
+ 
++    /* The server ignores redraws of windows that are not visible (is_visible), so
++     * don't ask it. Photoshop invalidates hundreds of hidden child windows while it builds a dialog. */
++    if (hwnd && is_window_hidden_locally( hwnd )) return TRUE;
++
+     SERVER_START_REQ( redraw_window )
+     {
+         req->window = wine_server_user_handle( hwnd );
