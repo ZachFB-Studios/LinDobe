@@ -1,0 +1,75 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Keep a window's Win32 rect on its monitor.
+
+Wayland gives a window no position, so Wine keeps the Win32 one while the compositor sets the size (the configure
+uses SWP_NOMOVE). Photoshop, restored at (2566,850) and sized to 2709 px by the compositor, extended past the right
+edge of the virtual screen. Pointer positions are clamped to the screen, so every click further right landed on one
+column (clicking a layer toggled its visibility), and hover jumped between the pointer and that column. On a
+configure, with or without a size, the rect moves back inside its monitor along each axis where it fits; a
+maximized window's border overhang is left as it is.
+---
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 95aeac2a..fccd9c62 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -534,6 +534,7 @@ static void wayland_configure_window(HWND hwnd)
+     BOOL needs_enter_size_move = FALSE;
+     BOOL needs_exit_size_move = FALSE;
+     BOOL restoring_from_minimize = FALSE;
++    BOOL keep_on_monitor = FALSE;
+     struct wayland_win_data *data;
+     RECT rect, surface_rect;
+ 
+@@ -661,6 +662,42 @@ static void wayland_configure_window(HWND hwnd)
+     rect = map_rect_from_surface(surface, rect);
+     OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+ 
++    /* wl16: Wayland gives a window no position, so Wine keeps the Win32 one while the compositor sets the size. A
++     * window restored at (2566,850) and sized to 2709 px by the compositor ended past the right edge of the
++     * virtual screen; pointer positions are clamped to the screen, so every click further right landed on the
++     * same column (Photoshop: clicking a layer toggled its visibility). Keep the Win32 rect inside its monitor. */
++    /* a configure without a size (floating window, the app's own size) checks the current Win32 rect */
++    if (!width || !height) rect = data->rects.window;
++    if (rect.right > rect.left && rect.bottom > rect.top)
++    {
++        HMONITOR hmonitor;
++        MONITORINFO mi = {.cbSize = sizeof(mi)};
++
++        if ((hmonitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONEAREST)) &&
++            NtUserGetMonitorInfo(hmonitor, &mi))
++        {
++            int dx = 0, dy = 0;
++            /* only along an axis where the window fits (a maximized window's border overhang stays as it is) */
++            if (rect.right - rect.left <= mi.rcMonitor.right - mi.rcMonitor.left)
++            {
++                if (rect.right > mi.rcMonitor.right) dx = mi.rcMonitor.right - rect.right;
++                if (rect.left < mi.rcMonitor.left) dx = mi.rcMonitor.left - rect.left;
++            }
++            if (rect.bottom - rect.top <= mi.rcMonitor.bottom - mi.rcMonitor.top)
++            {
++                if (rect.bottom > mi.rcMonitor.bottom) dy = mi.rcMonitor.bottom - rect.bottom;
++                if (rect.top < mi.rcMonitor.top) dy = mi.rcMonitor.top - rect.top;
++            }
++            if (dx || dy)
++            {
++                TRACE("hwnd=%p %s moved by %d,%d to stay on monitor %s\n", hwnd, wine_dbgstr_rect(&rect), dx, dy,
++                      wine_dbgstr_rect(&mi.rcMonitor));
++                OffsetRect(&rect, dx, dy);
++                keep_on_monitor = TRUE;
++            }
++        }
++    }
++
+     wayland_win_data_release(data);
+ 
+     TRACE("processing=%dx%d,%#x\n", width, height, state);
+@@ -669,7 +706,8 @@ static void wayland_configure_window(HWND hwnd)
+     if (needs_exit_size_move) send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
+ 
+     flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
+-    if (rect.left == rect.right || rect.bottom == rect.top) flags |= SWP_NOSIZE;
++    if (keep_on_monitor) flags &= ~SWP_NOMOVE;
++    if (rect.left == rect.right || rect.bottom == rect.top || !width || !height) flags |= SWP_NOSIZE;
+ 
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     if (!(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) != !(style & WS_MAXIMIZE)

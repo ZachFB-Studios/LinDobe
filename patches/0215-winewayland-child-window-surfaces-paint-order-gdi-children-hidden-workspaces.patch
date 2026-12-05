@@ -1,0 +1,918 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Child window surfaces for Adobe apps (paint order, GDI children, hidden workspaces).
+
+With the native Wayland driver After Effects showed every panel black, the comp viewer grey and every dialog text
+field black, panels stayed at their old place after a layout change, presents stalled for 12-22 s, and AE froze
+on a hidden workspace. On winex11 child windows are offscreen, so none of this changes X11.
+
+- Client subsurfaces of a toplevel are restacked in paint order (window tree, z-order), popups above the topmost.
+  They were stacked by last reconfigure, so containers covered their children.
+- Only a window's current client surface is attached (two surfaces on one HWND, D2D + vkd3d, left a stray one).
+- A child's WindowPosChanged updates the toplevel's client surfaces (positions only refreshed on a present).
+- Hidden or replaced client surfaces stay mapped, 1x1 below the toplevel: presents to unmapped ones never complete.
+- win32u: a client surface resized without a present for 400 ms gets RedrawWindow(RDW_ALLCHILDREN).
+- win32u: FIFO swap chains of non-offscreen child windows run as MAILBOX (host FIFO on subsurfaces blocked on a
+  hidden workspace and made NVIDIA aim commits seconds ahead), and their present waits end after 50 ms
+  (struct vulkan_swapchain gains present_wait_cap, honoured by winevulkan).
+- GDI overlays: a visible GDI child (Edit) of a WS_CLIPCHILDREN window with a client surface gets a sync
+  subsurface with a copy of its part of the toplevel buffer, above the parent's client surface. GDI children draw
+  into the toplevel buffer, below every client subsurface (also on the stock driver).
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 846f9289..4ae82630 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -162,6 +162,7 @@ struct swapchain
+     struct surface *surface;
+     VkExtent2D extents;
+     DWORD last_present;  /* tick count of the previous present, for offscreen re-copies */
++    BOOL child_mailbox;  /* FIFO of a child window's subsurface swap chain presented as MAILBOX */
+     BOOL paced;
+     VkPresentModeKHR app_mode;
+     uint64_t pace_index; /* refresh interval of the last paced present (shared pacing grid) */
+@@ -1969,6 +1970,10 @@ static void pace_offscreen_present_grid( struct swapchain *swapchain )
+ }
+ 
+ 
++/* Present waits of a child window's own subsurface swap chain end after 50 ms (see present_wait_timeout in
++ * winevulkan): a compositor never completes presents on a hidden workspace. */
++#define CHILD_PRESENT_WAIT_CAP_NS (50 * 1000000ull)
++
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
+ {
+@@ -1986,6 +1991,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     const VkPresentModeKHR *app_modes = NULL;
+     uint32_t app_mode_count = 0;
+     BOOL paced = FALSE;
++    BOOL child_mailbox = FALSE;
+     struct ratio raw_dpi;
+     RECT client_rect;
+     VkResult res;
+@@ -2053,6 +2059,31 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+         }
+         paced = TRUE;
+     }
++    /* A swap chain of a child window that is not offscreen presents to its own subsurface (Wayland). On
++     * Windows such swap chains are composed by DWM and never wait for the display, but host FIFO does: on a
++     * hidden workspace the compositor does not retire FIFO frames at all and After Effects' UI thread blocked
++     * in DXVK's frame latency wait; visible, NVIDIA's FIFO pacing asked for commit times seconds ahead. MAILBOX
++     * keeps one frame per vblank without blocking. */
++    else if (!surface->client->offscreen && is_fifo_mode( create_info->presentMode ) &&
++             NtUserGetAncestor( surface->hwnd, GA_PARENT ) != NtUserGetDesktopWindow() &&
++             host_surface_supports_present_mode( instance, physical_device, surface, VK_PRESENT_MODE_MAILBOX_KHR ))
++    {
++        static const VkPresentModeKHR mailbox_mode = VK_PRESENT_MODE_MAILBOX_KHR;
++        VkBaseOutStructure *next;
++
++        create_info_host.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++        for (next = (VkBaseOutStructure *)create_info_host.pNext; next; next = next->pNext)
++        {
++            if (next->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT) continue;
++            modes_info = (VkSwapchainPresentModesCreateInfoEXT *)next;
++            app_modes = modes_info->pPresentModes;
++            app_mode_count = modes_info->presentModeCount;
++            modes_info->pPresentModes = &mailbox_mode;
++            modes_info->presentModeCount = 1;
++        }
++        child_mailbox = TRUE;
++        TRACE( "child window %p: FIFO swap chain presented as MAILBOX\n", surface->hwnd );
++    }
+ 
+     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) res = VK_ERROR_OUT_OF_HOST_MEMORY;
+     else res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+@@ -2067,11 +2098,16 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+         return res;
+     }
+     swapchain->paced = paced;
++    swapchain->child_mailbox = child_mailbox;
+     swapchain->app_mode = create_info->presentMode;
+     TRACE( "swapchain %p, offscreen %u, paced %u\n", swapchain, surface->client->offscreen, paced );
+ 
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
++    /* only a child window that is not offscreen presents to a surface of its own (Wayland subsurface; on X11
++     * child windows are offscreen). */
++    if (!surface->client->offscreen && NtUserGetAncestor( surface->hwnd, GA_PARENT ) != NtUserGetDesktopWindow())
++        swapchain->obj.present_wait_cap = CHILD_PRESENT_WAIT_CAP_NS;
+     swapchain->extents = create_info->imageExtent;
+     /* An offscreen client window keeps the size of the swapchain images until the swapchain
+      * is recreated; the copy to the toplevel stretches it to the window, as DXGI does. Without
+@@ -2215,7 +2251,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         for (uint32_t i = 0; i < mode_info->swapchainCount; i++)
+         {
+             struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-            host_modes[i] = swapchain->paced ? VK_PRESENT_MODE_IMMEDIATE_KHR : app_present_modes[i];
++            host_modes[i] = swapchain->paced ? VK_PRESENT_MODE_IMMEDIATE_KHR :
++                            swapchain->child_mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : app_present_modes[i];
+         }
+         mode_info->pPresentModes = host_modes;
+     }
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 1b487d1e..8d5eb95f 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -368,6 +368,44 @@ static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_re
+     return rect;
+ }
+ 
++/* wl08: resize repaints for client surfaces that are not offscreen (Wayland subsurfaces). Such a surface shows
++ * only what the application presents to it; after a resize of the main window After Effects re-lays out its
++ * panels but does not present some of them again until something repaints them, and their subsurface then
++ * showed nothing (on Windows DWM keeps stretching the old frame; X11 copies the last frame offscreen). A
++ * surface that changed size and has not presented 400 ms later gets its window tree invalidated. */
++static pthread_mutex_t repaint_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct client_surface *repaint_pending[64];
++static unsigned int repaint_count;
++
++static BOOL repaint_take( struct client_surface *surface )   /* removes it; TRUE if it was pending */
++{
++    BOOL found = FALSE;
++    unsigned int i;
++
++    if (!ReadNoFence( (LONG *)&repaint_count )) return FALSE;
++    pthread_mutex_lock( &repaint_lock );
++    for (i = 0; i < repaint_count; i++)
++        if (repaint_pending[i] == surface) { repaint_pending[i] = repaint_pending[--repaint_count]; found = TRUE; break; }
++    pthread_mutex_unlock( &repaint_lock );
++    return found;
++}
++
++static void repaint_add( struct client_surface *surface )
++{
++    BOOL added = FALSE;
++    unsigned int i;
++
++    pthread_mutex_lock( &repaint_lock );
++    for (i = 0; i < repaint_count; i++) if (repaint_pending[i] == surface) break;
++    if (i == repaint_count && repaint_count < ARRAY_SIZE(repaint_pending))
++    {
++        repaint_pending[repaint_count++] = surface;
++        added = TRUE;
++    }
++    pthread_mutex_unlock( &repaint_lock );
++    if (added) client_surface_schedule_present( surface, 400 );
++}
++
+ static void client_surface_update_locked( struct client_surface *surface )
+ {
+     RECT virtual_rect = surface->virtual_rect, monitor_rect = surface->monitor_rect;
+@@ -383,6 +421,11 @@ static void client_surface_update_locked( struct client_surface *surface )
+     surface->updated = surface->updated || surface->toplevel != toplevel ||
+                        !EqualRect( &surface->virtual_rect, &virtual_rect ) ||
+                        !EqualRect( &surface->monitor_rect, &monitor_rect );
++
++    if (!surface->offscreen && surface->present_size.cx &&
++        (surface->monitor_rect.right - surface->monitor_rect.left != monitor_rect.right - monitor_rect.left ||
++         surface->monitor_rect.bottom - surface->monitor_rect.top != monitor_rect.bottom - monitor_rect.top))
++        repaint_add( surface );
+ }
+ 
+ void update_client_surfaces( HWND hwnd )
+@@ -487,6 +530,7 @@ static void client_surface_present_locked( struct client_surface *surface, BOOL
+ 
+         client_surface_update_locked( surface );
+         if (owner && owner != surface) return;
++        if (!late && !surface->offscreen) repaint_take( surface );
+         if (!late)
+         {
+             surface->present_size.cx = surface->monitor_rect.right - surface->monitor_rect.left;
+@@ -519,6 +563,14 @@ void client_surface_present( struct client_surface *surface )
+ /* copies the last presented frame again, unless the window changed size since (see above) */
+ void client_surface_recopy( struct client_surface *surface )
+ {
++    if (!surface->offscreen && repaint_take( surface ))
++    {
++        HWND hwnd = surface->hwnd;
++        TRACE( "%s resized without a present since, repainting %p\n", debugstr_client_surface( surface ), hwnd );
++        if (hwnd) NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
++        return;
++    }
++
+     pthread_mutex_lock( &surfaces_lock );
+     client_surface_present_locked( surface, TRUE );
+     pthread_mutex_unlock( &surfaces_lock );
+diff --git a/dlls/winevulkan/vulkan_private.h b/dlls/winevulkan/vulkan_private.h
+index bc8fe305..e63b4ef5 100644
+--- a/dlls/winevulkan/vulkan_private.h
++++ b/dlls/winevulkan/vulkan_private.h
+@@ -68,6 +68,21 @@ struct conversion_context
+     struct list alloc_entries;
+ };
+ 
++/* wl12: a swap chain with a present wait cap (win32u sets one for a child window's own subsurface, Wayland) never
++ * waits longer than that for a present and reports success then. A surface the compositor does not show (hidden
++ * workspace) never completes a present, and DXVK's frame latency wait blocked the application for good; on
++ * Windows DWM composes such swap chains and an occluded present never blocks. */
++static inline UINT64 present_wait_timeout(VkSwapchainKHR handle, UINT64 timeout)
++{
++    UINT64 cap = vulkan_swapchain_from_handle(handle)->present_wait_cap;
++    return cap && timeout > cap ? cap : timeout;
++}
++
++static inline VkResult present_wait_result(VkResult result, UINT64 timeout, UINT64 asked)
++{
++    return result == VK_TIMEOUT && timeout != asked ? VK_SUCCESS : result;
++}
++
+ static inline void init_conversion_context(struct conversion_context *pool)
+ {
+     pool->used = 0;
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+index 57039538..39f21a48 100644
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -71861,7 +71861,12 @@ static NTSTATUS thunk64_vkWaitForPresent2KHR(void *args)
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresent2KHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->pPresentWait2Info);
++    {
++        VkPresentWait2InfoKHR info = *params->pPresentWait2Info;   /* wl12 */
++        info.timeout = present_wait_timeout(params->swapchain, info.timeout);
++        params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresent2KHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &info);
++        params->result = present_wait_result(params->result, info.timeout, params->pPresentWait2Info->timeout);
++    }
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71880,7 +71885,12 @@ static NTSTATUS thunk32_vkWaitForPresent2KHR(void *args)
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+     convert_VkPresentWait2InfoKHR_win32_to_host((const VkPresentWait2InfoKHR32 *)UlongToPtr(params->pPresentWait2Info), &pPresentWait2Info_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresent2KHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &pPresentWait2Info_host);
++    {
++        UINT64 asked = pPresentWait2Info_host.timeout;   /* wl12 */
++        pPresentWait2Info_host.timeout = present_wait_timeout(params->swapchain, asked);
++        params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresent2KHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &pPresentWait2Info_host);
++        params->result = present_wait_result(params->result, pPresentWait2Info_host.timeout, asked);
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -71891,7 +71901,11 @@ static NTSTATUS thunk64_vkWaitForPresentKHR(void *args)
+ 
+     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresentKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    {
++        UINT64 timeout = present_wait_timeout(params->swapchain, params->timeout);   /* wl12 */
++        params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresentKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, timeout);
++        params->result = present_wait_result(params->result, timeout, params->timeout);
++    }
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71909,7 +71923,11 @@ static NTSTATUS thunk32_vkWaitForPresentKHR(void *args)
+ 
+     TRACE("%#x, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresentKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    {
++        UINT64 timeout = present_wait_timeout(params->swapchain, params->timeout);   /* wl12 */
++        params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresentKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, timeout);
++        params->result = present_wait_result(params->result, timeout, params->timeout);
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index b32a43f7..7bf58dda 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -271,6 +271,8 @@ static const struct wp_fractional_scale_v1_listener wp_fractional_scale_listener
+  *
+  * Creates a role-less wayland surface.
+  */
++static void gdi_overlay_destroy(struct wayland_gdi_overlay *overlay);   /* wl11 */
++
+ struct wayland_surface *wayland_surface_create(HWND hwnd)
+ {
+     struct wayland_surface *surface;
+@@ -285,6 +287,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+     TRACE("surface=%p\n", surface);
+ 
+     surface->hwnd = hwnd;
++    surface->overlays_dirty = TRUE;   /* wl11 */
+     surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
+     if (!surface->wl_surface)
+     {
+@@ -352,6 +355,9 @@ void wayland_surface_destroy(struct wayland_surface *surface)
+ 
+     wayland_surface_clear_role(surface);
+ 
++    while (surface->overlay_count) gdi_overlay_destroy(&surface->overlays[--surface->overlay_count]);
++    free(surface->overlays);
++
+     if (surface->wp_alpha_modifier_surface_v1)
+     {
+         wp_alpha_modifier_surface_v1_destroy(surface->wp_alpha_modifier_surface_v1);
+@@ -769,6 +775,304 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
+         wp_viewport_set_destination(surface->wp_viewport, -1, -1);
+ }
+ 
++/* wl11: GDI overlays. A window with a client surface (Vulkan/GL swap chain) is a subsurface above the toplevel
++ * surface, and the toplevel surface carries the GDI pixels of every window. A GDI child of such a window (After
++ * Effects: the Edit control of every text field sits in a container whose own swap chain draws the field's
++ * frame and a black placeholder) was covered by its parent's subsurface: all dialog fields showed black. On
++ * Windows and X11 (child windows are offscreen there, the copy honours WS_CLIPCHILDREN) the child shows. Each
++ * visible child without a shown client surface of a WS_CLIPCHILDREN window with one gets an overlay: a sync
++ * subsurface with a copy of its part of the toplevel buffer, stacked right above the parent's client surface
++ * and below the client surfaces of its own children. */
++static void gdi_overlay_buffer_release(void *data, struct wl_buffer *buffer)
++{
++    wayland_shm_buffer_unref(data);
++}
++
++static const struct wl_buffer_listener gdi_overlay_buffer_listener = { gdi_overlay_buffer_release };
++
++static void gdi_overlay_destroy(struct wayland_gdi_overlay *overlay)
++{
++    if (overlay->wl_subsurface) wl_subsurface_destroy(overlay->wl_subsurface);
++    if (overlay->wp_viewport) wp_viewport_destroy(overlay->wp_viewport);
++    if (overlay->wl_surface) wl_surface_destroy(overlay->wl_surface);
++    memset(overlay, 0, sizeof(*overlay));
++}
++
++static struct wayland_gdi_overlay *gdi_overlay_find(struct wayland_surface *surface, HWND hwnd)
++{
++    int i;
++    for (i = 0; i < surface->overlay_count; i++)
++        if (surface->overlays[i].hwnd == hwnd) return &surface->overlays[i];
++    return NULL;
++}
++
++/* the overlay of a GDI window (created if needed), placed at rect (toplevel buffer coordinates) */
++static struct wayland_gdi_overlay *gdi_overlay_get(struct wayland_surface *surface, HWND hwnd, const RECT *rect)
++{
++    struct wayland_gdi_overlay *overlay;
++    struct wl_region *empty;
++
++    if (!(overlay = gdi_overlay_find(surface, hwnd)))
++    {
++        if (surface->overlay_count == surface->overlay_capacity)
++        {
++            int capacity = surface->overlay_capacity ? surface->overlay_capacity * 2 : 16;
++            struct wayland_gdi_overlay *grown = realloc(surface->overlays, capacity * sizeof(*grown));
++            if (!grown) return NULL;
++            surface->overlays = grown;
++            surface->overlay_capacity = capacity;
++        }
++        overlay = &surface->overlays[surface->overlay_count];
++        memset(overlay, 0, sizeof(*overlay));
++        if (!(overlay->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor))) return NULL;
++        wl_surface_set_user_data(overlay->wl_surface, surface->hwnd);
++        /* input goes to the toplevel surface below, as for client surfaces */
++        if ((empty = wl_compositor_create_region(process_wayland.wl_compositor)))
++        {
++            wl_surface_set_input_region(overlay->wl_surface, empty);
++            wl_region_destroy(empty);
++        }
++        overlay->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter, overlay->wl_surface);
++        /* synchronized (the default for a subsurface): content and position apply with the toplevel commit,
++         * together with the toplevel buffer they are copied from */
++        overlay->wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
++                                                                 overlay->wl_surface, surface->wl_surface);
++        if (!overlay->wp_viewport || !overlay->wl_subsurface)
++        {
++            gdi_overlay_destroy(overlay);
++            return NULL;
++        }
++        overlay->hwnd = hwnd;
++        surface->overlay_count++;
++        TRACE("hwnd=%p new GDI overlay for %p %s\n", surface->hwnd, hwnd, wine_dbgstr_rect(rect));
++    }
++
++    overlay->used = TRUE;
++    if (!EqualRect(&overlay->rect, rect))
++    {
++        RECT dst = map_rect_to_surface(surface, *rect);
++        overlay->rect = *rect;
++        overlay->stale = TRUE;
++        wl_subsurface_set_position(overlay->wl_subsurface, dst.left, dst.top);
++        wp_viewport_set_destination(overlay->wp_viewport, max(1, dst.right - dst.left), max(1, dst.bottom - dst.top));
++    }
++    return overlay;
++}
++
++/* copies the overlay's part of the toplevel buffer into a new buffer of its own (a wl_buffer is released
++ * once for all surfaces, so the toplevel's buffers are not shared) and commits it (applied with the toplevel) */
++static void gdi_overlay_fill(struct wayland_gdi_overlay *overlay, struct wayland_shm_buffer *src)
++{
++    int width = overlay->rect.right - overlay->rect.left, height = overlay->rect.bottom - overlay->rect.top;
++    int x0 = max(0, overlay->rect.left), x1 = min(src->width, overlay->rect.right), y;
++    struct wayland_shm_buffer *buffer;
++
++    if (width <= 0 || height <= 0) return;
++    if (!(buffer = wayland_shm_buffer_create(width, height, src->format))) return;
++    wl_buffer_add_listener(buffer->wl_buffer, &gdi_overlay_buffer_listener, buffer);
++
++    if (x0 < x1)
++    {
++        for (y = max(0, overlay->rect.top); y < min(src->height, overlay->rect.bottom); y++)
++            memcpy((UINT32 *)buffer->map_data + (y - overlay->rect.top) * width + (x0 - overlay->rect.left),
++                   (UINT32 *)src->map_data + y * src->width + x0, (x1 - x0) * sizeof(UINT32));
++    }
++
++    wl_surface_attach(overlay->wl_surface, buffer->wl_buffer, 0, 0);
++    wl_surface_damage_buffer(overlay->wl_surface, 0, 0, width, height);
++    wp_viewport_set_source(overlay->wp_viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(height));
++    wl_surface_commit(overlay->wl_surface);
++    overlay->stale = FALSE;
++    /* the reference left is dropped by the release event */
++}
++
++/* a window's GDI area in the toplevel buffer, clipped to its parent's client area (clip) */
++static BOOL gdi_overlay_rect(struct wayland_surface *surface, HWND hwnd, const RECT *clip, RECT *rect)
++{
++    UINT dpi = NtUserGetWinMonitorDpi(surface->hwnd, MDT_RAW_DPI);
++    RECT toplevel, window;
++
++    if (!NtUserGetWindowRect(hwnd, &window, dpi) || !NtUserGetWindowRect(surface->hwnd, &toplevel, dpi)) return FALSE;
++    OffsetRect(&window, -toplevel.left, -toplevel.top);
++    return intersect_rect(rect, &window, clip);
++}
++
++struct stack_entry
++{
++    struct wl_surface *wl_surface;
++    struct wl_subsurface *wl_subsurface;
++    struct wayland_client_surface *client;   /* NULL for a GDI overlay */
++    HWND hwnd;
++};
++
++/* a window's client surface if it is shown as a subsurface of this toplevel, else NULL */
++static struct wayland_client_surface *shown_client(HWND hwnd, HWND toplevel)
++{
++    struct wayland_client_surface *client = NULL;
++    struct wayland_win_data *data;
++
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        client = data->client_surface;
++        if (client && (!client->wl_subsurface || client->hidden || client->toplevel != toplevel)) client = NULL;
++        wayland_win_data_release(data);
++    }
++    return client;
++}
++
++/* Client surfaces (and wl11 GDI overlays) of a toplevel in paint order: a window's own, then for each child from
++ * the bottom of the z-order up (GW_CHILD is the topmost child) its overlay and its own subtree. Every one is a
++ * subsurface of the toplevel's wl_surface. rebuild: create / move the overlays, else only look the existing ones
++ * up. Called with win_data_mutex held (recursive). */
++static void collect_stack(struct wayland_surface *surface, HWND hwnd, struct stack_entry *out, int *count, int max,
++                          int depth, BOOL rebuild)
++{
++    struct wayland_client_surface *client = shown_client(hwnd, surface->hwnd);
++    BOOL overlays = FALSE;
++    HWND child, *kids;
++    int n = 0, size = 64;
++
++    if (client && *count < max)
++    {
++        out[(*count)++] = (struct stack_entry){ client->wl_surface, client->wl_subsurface, client, hwnd };
++        overlays = (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CLIPCHILDREN);
++    }
++    if (depth > 32 || !(child = NtUserGetWindowRelative(hwnd, GW_CHILD))) return;
++    if (!(kids = malloc(size * sizeof(*kids)))) return;
++    for (; child; child = NtUserGetWindowRelative(child, GW_HWNDNEXT))
++    {
++        if (n == size)
++        {
++            HWND *grown = realloc(kids, (size *= 2) * sizeof(*kids));
++            if (!grown) break;
++            kids = grown;
++        }
++        kids[n++] = child;
++    }
++    while (n--)
++    {
++        HWND kid = kids[n];
++
++        if (overlays && *count < max && !shown_client(kid, surface->hwnd) && NtUserIsWindowVisible(kid))
++        {
++            struct wayland_gdi_overlay *overlay = NULL;
++            RECT rect;
++
++            if (!rebuild) overlay = gdi_overlay_find(surface, kid);
++            else if (gdi_overlay_rect(surface, kid, &client->rect, &rect)) overlay = gdi_overlay_get(surface, kid, &rect);
++            if (overlay) out[(*count)++] = (struct stack_entry){ overlay->wl_surface, overlay->wl_subsurface, NULL, kid };
++        }
++        collect_stack(surface, kid, out, count, max, depth + 1, rebuild);
++    }
++    free(kids);
++}
++
++#define MAX_STACKED_CLIENTS 512
++
++/* The topmost client surface or overlay of a toplevel (owned popups go above it), or NULL. */
++static struct wl_surface *wayland_surface_top_client(struct wayland_surface *surface)
++{
++    struct stack_entry *list;
++    struct wl_surface *top = NULL;
++    int count = 0;
++
++    if (!(list = malloc(MAX_STACKED_CLIENTS * sizeof(*list)))) return NULL;
++    collect_stack(surface, surface->hwnd, list, &count, MAX_STACKED_CLIENTS, 0, FALSE);
++    if (count) top = list[count - 1].wl_surface;
++    free(list);
++    return top;
++}
++
++/* Puts every client subsurface of the toplevel right above the toplevel surface, in paint order. Placing
++ * each one above the toplevel surface when it was (re)configured left them in the order they were last
++ * touched: a panel's container (After Effects: a dark background swapchain) or a sibling without
++ * WS_CLIPSIBLINGS covered the swapchains of the windows above it and the panels showed black. Subsurfaces
++ * that are not client surfaces (owned popups) are not moved and so stay above all of them.
++ * wl11: also rebuilds the GDI overlays; new or moved ones get a copy of contents (the toplevel buffer). */
++static void restack_with_contents(struct wayland_surface *surface, struct wayland_shm_buffer *contents)
++{
++    struct stack_entry *list;
++    struct wl_surface *below = surface->wl_surface;
++    int count = 0, i, kept;
++
++    if (!(list = malloc(MAX_STACKED_CLIENTS * sizeof(*list)))) return;
++    for (i = 0; i < surface->overlay_count; i++) surface->overlays[i].used = FALSE;
++    collect_stack(surface, surface->hwnd, list, &count, MAX_STACKED_CLIENTS, 0, TRUE);
++    for (i = 0; i < count; i++)
++    {
++        wl_subsurface_place_above(list[i].wl_subsurface, below);
++        below = list[i].wl_surface;
++        if (list[i].client) list[i].client->needs_restack = FALSE;
++    }
++
++    /* overlays of windows that are gone, hidden or got a client surface */
++    for (i = kept = 0; i < surface->overlay_count; i++)
++    {
++        if (!surface->overlays[i].used)
++        {
++            TRACE("hwnd=%p GDI overlay for %p removed\n", surface->hwnd, surface->overlays[i].hwnd);
++            gdi_overlay_destroy(&surface->overlays[i]);
++        }
++        else surface->overlays[kept++] = surface->overlays[i];
++    }
++    surface->overlay_count = kept;
++    surface->overlays_dirty = FALSE;
++    if (contents)
++        for (i = 0; i < surface->overlay_count; i++)
++            if (surface->overlays[i].stale) gdi_overlay_fill(&surface->overlays[i], contents);
++
++    if (TRACE_ON(waylanddrv))
++    {
++        char buf[4096]; int len = 0;
++        for (i = 0; i < count && len < (int)sizeof(buf) - 24; i++)
++            len += snprintf(buf + len, sizeof(buf) - len, list[i].client ? " %p" : " [%p]", list[i].hwnd);
++        TRACE("hwnd=%p restacked %d client surfaces ([gdi overlays] %d), bottom to top:%s\n",
++              surface->hwnd, count, surface->overlay_count, buf);
++    }
++    free(list);
++}
++
++static void wayland_surface_restack_clients(struct wayland_surface *surface)
++{
++    struct wayland_shm_buffer *contents = NULL;
++    struct wayland_win_data *data;
++
++    if ((data = wayland_win_data_get(surface->hwnd)))
++    {
++        if ((contents = data->window_contents)) wayland_shm_buffer_ref(contents);
++        wayland_win_data_release(data);
++    }
++    restack_with_contents(surface, contents);
++    if (contents) wayland_shm_buffer_unref(contents);
++}
++
++/* wl11: called with the toplevel's new buffer, before its commit: rebuilds the overlays if windows moved, and
++ * copies the damaged ones again. The overlays are sync subsurfaces, so they change with that commit. */
++void wayland_surface_update_overlays(struct wayland_surface *surface, struct wayland_shm_buffer *contents,
++                                     HRGN damage_region)
++{
++    int i;
++
++    if (!contents) return;
++    if (surface->overlays_dirty) restack_with_contents(surface, contents);
++    for (i = 0; i < surface->overlay_count; i++)
++    {
++        struct wayland_gdi_overlay *overlay = &surface->overlays[i];
++        if (overlay->stale || !damage_region || NtGdiRectInRegion(damage_region, &overlay->rect))
++            gdi_overlay_fill(overlay, contents);
++    }
++}
++
++/* wl11: a child window moved, was shown or hidden: rebuild the overlays at the next present or flush */
++void wayland_surface_invalidate_overlays(HWND toplevel)
++{
++    struct wayland_win_data *data;
++
++    if (!(data = wayland_win_data_get(toplevel))) return;
++    if (data->wayland_surface) data->wayland_surface->overlays_dirty = TRUE;
++    wayland_win_data_release(data);
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_client
+  *
+@@ -783,12 +1087,19 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+     /* The offset of the client area origin relatively to the window origin. */
+     rect = map_rect_to_surface(surface, rect);
+ 
+-    TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
++    TRACE("hwnd=%p client hwnd=%p rect=%s\n", surface->hwnd, client->client.hwnd, wine_dbgstr_rect(&rect));
++
++    /* wl11: before the restack, which clips the GDI overlays of this window's children to it */
++    if (client_rect && !EqualRect(&client->rect, client_rect))
++    {
++        client->rect = *client_rect;
++        surface->overlays_dirty = TRUE;
++    }
+ 
+     if (client->wl_subsurface)
+     {
+         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
+-        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
++        if (client->needs_restack || surface->overlays_dirty) wayland_surface_restack_clients(surface);
+     }
+ 
+     if (rect.left != rect.right && rect.top != rect.bottom)
+@@ -865,10 +1176,11 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+         TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
+ 
+         wl_subsurface_set_position(surface->wl_subsurface, rect.left, rect.top);
+-        if (owner_data->client_surface && owner_data->client_surface->wl_subsurface)
+-            wl_subsurface_place_above(surface->wl_subsurface, owner_data->client_surface->wl_surface);
+-        else
+-            wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
++        {
++            /* above every client surface of the owner (panels of child windows included) */
++            struct wl_surface *top = wayland_surface_top_client(owner_surface);
++            wl_subsurface_place_above(surface->wl_subsurface, top ? top : owner_surface->wl_surface);
++        }
+         wl_surface_commit(owner_surface->wl_surface);
+ 
+         memset(&surface->processing, 0, sizeof(surface->processing));
+@@ -1279,10 +1591,13 @@ static void wayland_client_surface_update(struct client_surface *client)
+     if(toplevel) visible = NtUserIsWindowVisible(hwnd);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+-    if (toplevel && visible)
++    /* Only the window's current client surface is shown. A window can have two (After Effects' viewer:
++     * a Direct2D swap chain and a D3D12 one); attaching the other one here made it a second, stray
++     * subsurface that sat on top of the stack and covered the current one. */
++    if (toplevel && visible && (!data->client_surface || data->client_surface == surface))
+         wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
+     else
+-        wayland_client_surface_attach(surface, NULL, NULL);
++        wayland_client_surface_hide(surface);
+ 
+     wayland_win_data_release(data);
+ }
+@@ -1426,6 +1741,8 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+         }
+ 
+         client->toplevel = 0;
++        client->hidden = FALSE;
++        client->parent_surface = NULL;
+         return;
+     }
+ 
+@@ -1435,6 +1752,9 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+         return wayland_client_surface_attach(client, NULL, NULL);
+     }
+ 
++    if (client->toplevel == toplevel && client->parent_surface != surface->wl_surface)
++        wayland_client_surface_attach(client, NULL, NULL);   /* the toplevel got a new wl_surface */
++
+     if (client->toplevel != toplevel)
+     {
+         wayland_client_surface_attach(client, NULL, NULL);
+@@ -1447,9 +1767,13 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+ 
+         /* Present contents independently of the parent surface. */
+         wl_subsurface_set_desync(client->wl_subsurface);
++        client->needs_restack = TRUE;
+ 
+         client->toplevel = toplevel;
++        client->parent_surface = surface->wl_surface;
+     }
++    else if (client->hidden) client->needs_restack = TRUE;   /* back from below the toplevel surface */
++    client->hidden = FALSE;
+ 
+     wayland_surface_reconfigure_client(surface, client, rect);
+     /* Commit to apply subsurface positioning. */
+@@ -1459,6 +1783,50 @@ done:
+     wayland_win_data_release(toplevel_data);
+ }
+ 
++/* Hides a client surface without unmapping it. The application keeps presenting to a hidden surface (a
++ * collapsed panel, or the second swap chain of a window whose other one is shown), and a wl_surface that is
++ * not mapped never gets presentation feedback or FIFO barrier releases: vkWaitForPresentKHR and FIFO presents
++ * then stalled for 12-22 s per frame (NVIDIA), blocking After Effects' UI thread in DXVK's frame latency wait.
++ * The subsurface stays, moved below the toplevel surface and shrunk to 1x1, so it is covered but still mapped.
++ * It is destroyed only when the window detaches or the toplevel's surface goes away. */
++void wayland_client_surface_hide(struct wayland_client_surface *client)
++{
++    struct wayland_win_data *toplevel_data;
++    struct wayland_surface *surface;
++
++    HWND toplevel = client->wl_subsurface ? client->toplevel : client->client.toplevel;
++
++    if (client->hidden && client->wl_subsurface) return;
++    if (!toplevel || !(toplevel_data = wayland_win_data_get(toplevel)) || !(surface = toplevel_data->wayland_surface) ||
++        (client->wl_subsurface && surface->wl_surface != client->parent_surface))
++    {
++        if (toplevel && toplevel_data) wayland_win_data_release(toplevel_data);
++        return wayland_client_surface_attach(client, NULL, NULL);
++    }
++
++    /* never shown yet: map it hidden right away, an unmapped surface stalls its presents just the same */
++    if (!client->wl_subsurface)
++    {
++        if (!(client->wl_subsurface = wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
++                                                                      client->wl_surface, surface->wl_surface)))
++        {
++            wayland_win_data_release(toplevel_data);
++            return;
++        }
++        wl_subsurface_set_desync(client->wl_subsurface);
++        client->toplevel = toplevel;
++        client->parent_surface = surface->wl_surface;
++    }
++
++    TRACE("client hwnd %p hidden below toplevel %p\n", client->client.hwnd, client->toplevel);
++    wl_subsurface_set_position(client->wl_subsurface, 0, 0);
++    wl_subsurface_place_below(client->wl_subsurface, surface->wl_surface);
++    wp_viewport_set_destination(client->wp_viewport, 1, 1);
++    client->hidden = TRUE;
++    wl_surface_commit(surface->wl_surface);
++    wayland_win_data_release(toplevel_data);
++}
++
+ static void dummy_buffer_release(void *data, struct wl_buffer *buffer)
+ {
+     struct wayland_shm_buffer *shm_buffer = data;
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b2..6e009cc2 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -259,6 +259,9 @@ struct wayland_client_surface
+     struct wl_subsurface *wl_subsurface;
+     struct wp_viewport *wp_viewport;
+     struct wp_color_management_surface_v1 *color_management;
++    BOOL needs_restack;   /* new subsurface: put the toplevel's client surfaces back in paint order */
++    BOOL hidden;          /* kept mapped below the toplevel surface (see wayland_client_surface_hide) */
++    struct wl_surface *parent_surface;
+ };
+ 
+ extern struct wayland_client_surface *impl_from_client_surface(struct client_surface *client);
+@@ -308,6 +311,25 @@ struct wayland_surface
+     struct wayland_window_config window;
+     int content_width, content_height;
+     HCURSOR hcursor;
++    /* wl11: GDI overlays of a toplevel (see wayland_surface_restack_clients) */
++    struct wayland_gdi_overlay *overlays;
++    int overlay_count, overlay_capacity;
++    BOOL overlays_dirty;
++};
++
++/* wl11: a GDI child window (no client surface of its own) of a window with a client surface and
++ * WS_CLIPCHILDREN. Its pixels live in the toplevel's buffer, below every client subsurface; the overlay
++ * is a sync subsurface showing a copy of that part of the toplevel buffer, stacked right above the
++ * parent's client surface. */
++struct wayland_gdi_overlay
++{
++    HWND hwnd;
++    RECT rect;                       /* in the toplevel buffer (window, raw monitor DPI) */
++    struct wl_surface *wl_surface;
++    struct wl_subsurface *wl_subsurface;
++    struct wp_viewport *wp_viewport;
++    BOOL used;                       /* seen by the last rebuild */
++    BOOL stale;                      /* new or moved: needs a copy of the toplevel buffer */
+ };
+ 
+ /**********************************************************************
+@@ -348,6 +370,10 @@ POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
+ RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
+ POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
+ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
++void wayland_client_surface_hide(struct wayland_client_surface *client);
++void wayland_surface_update_overlays(struct wayland_surface *surface, struct wayland_shm_buffer *contents,
++                                     HRGN damage_region);
++void wayland_surface_invalidate_overlays(HWND toplevel);
+ void wayland_surface_ensure_contents(struct wayland_surface *surface);
+ void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
+ void wayland_surface_assign_icon(struct wayland_surface *surface);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb4..f0c8aed1 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -470,6 +470,29 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+ 
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
++
++    /* A child window moved, was resized, shown or hidden: client surfaces (its own and its children's) are
++     * subsurfaces of the toplevel placed at their window's position, and win32u only refreshes that position
++     * when the surface presents again. A panel that is not redrawn after a layout change (After Effects'
++     * timeline after a resize of the main window) stayed at its old place or size. Updated here, with
++     * win_data unlocked (update_client_surfaces takes win32u's surfaces lock first). */
++    if (NtUserGetAncestor(hwnd, GA_PARENT) != NtUserGetDesktopWindow() &&
++        (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) ||
++         (swp_flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)))
++    {
++        HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
++        if (root && root != hwnd)
++        {
++            wayland_surface_invalidate_overlays(root);   /* wl11: GDI children moved / shown / hidden */
++            update_client_surfaces(root);
++        }
++
++        /* A child resized or shown by a layout change after a compositor resize was not always redrawn (After
++         * Effects' timeline and side panels kept showing nothing), so invalidate it and its children. This
++         * only marks them; they paint from the application's next message loop. */
++        if (!(swp_flags & SWP_NOSIZE) || (swp_flags & SWP_SHOWWINDOW))
++            NtUserRedrawWindow(hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
++    }
+ }
+ 
+ static void wayland_configure_window(HWND hwnd)
+@@ -608,6 +631,13 @@ static void wayland_configure_window(HWND hwnd)
+     }
+ 
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
++
++    /* A resize from the compositor: repaint the whole window tree once. Child windows that present through
++     * a swap chain (After Effects' timeline and side panels) are laid out for the new size but not always
++     * redrawn, and on Wayland their client surfaces then show nothing at the new size (X11 hid this by
++     * stretching the last copied frame). */
++    if (!(flags & SWP_NOSIZE))
++        NtUserRedrawWindow(hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+ }
+ 
+ /**********************************************************************
+@@ -807,6 +837,12 @@ void WAYLAND_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
+     wayland_win_data_release(data);
+ }
+ 
++/* win32u (patch 0136) marks the client surface vkd3d presents to; another surface of the same window must
++ * not take its place (After Effects' Direct2D swap chain on the D3D12 viewer window). */
++static const WCHAR vkd3d_present_prop[] =
++    {'_','_','w','i','n','e','_','v','k','d','3','d','_','p','r','e','s','e','n','t','_',
++     's','u','r','f','a','c','e',0};
++
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ {
+     HWND toplevel = new_client->client.toplevel;
+@@ -817,20 +853,29 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ 
+     /* ownership is shared with the callers, the last caller to release
+      * its reference will also destroy it and clear our pointer. */
++    void *owner;
++
+     if(toplevel) visible = NtUserIsWindowVisible(hwnd);
++    owner = NtUserGetProp(hwnd, vkd3d_present_prop);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+-    if (new_client != data->client_surface)
++    if (owner && owner != &new_client->client && data->client_surface &&
++        &data->client_surface->client == owner)
++    {
++        TRACE("hwnd %p: vkd3d surface %p keeps the window, not %p\n", hwnd, owner, new_client);
++        wayland_client_surface_hide(new_client);
++    }
++    else if (new_client != data->client_surface)
+     {
+         if ((old_client = data->client_surface))
+-            wayland_client_surface_attach(old_client, NULL, NULL);
++            wayland_client_surface_hide(old_client);
+ 
+         if ((data->client_surface = new_client))
+         {
+             if (toplevel && visible)
+                 wayland_client_surface_attach(new_client, toplevel, &rect);
+             else
+-                wayland_client_surface_attach(new_client, NULL, NULL);
++                wayland_client_surface_hide(new_client);
+         }
+     }
+ 
+@@ -850,6 +895,8 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+         if (wayland_surface_reconfigure(wayland_surface))
+         {
+             wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
++            /* wl11: GDI overlays copy their part of this buffer and apply with the commit below */
++            wayland_surface_update_overlays(wayland_surface, shm_buffer, damage_region);
+             wl_surface_commit(wayland_surface->wl_surface);
+             committed = TRUE;
+         }
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index d2209a3e..1e7ebc53 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -260,6 +260,7 @@ static inline struct vulkan_surface *vulkan_surface_from_handle( VkSurfaceKHR ha
+ struct vulkan_swapchain
+ {
+     VULKAN_OBJECT_HEADER( VkSwapchainKHR, swapchain );
++    UINT64 present_wait_cap;   /* ns, 0 = none: present waits end after this long (win32u sets it, see wl12) */
+ };
+ 
+ static inline struct vulkan_swapchain *vulkan_swapchain_from_handle( VkSwapchainKHR handle )

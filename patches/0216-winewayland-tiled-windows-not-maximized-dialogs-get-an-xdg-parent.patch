@@ -1,0 +1,109 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Tiled windows aren't maximized, dialogs get their owner as xdg parent.
+
+- Hyprland reports tiled windows as maximized + tiled at the tile size, and a real maximize leaves out panels and
+  gaps the Win32 work area doesn't know about. Windows always gives a maximized window its monitor's work area,
+  and apps with their own frame (Photoshop, Illustrator) size their client area to it in WM_NCCALCSIZE (window
+  1052x919, client (0,-1)-(3840,2159)); the driver then crops the window to its top-left corner: Photoshop's main
+  window was blank, Illustrator's home screen, artboard and Properties panel missing. A maximized configure (tiled
+  or not, not fullscreen) whose size isn't the monitor's work area (2 px slack) is treated as a normal window of
+  that size, as on X11, where the compositor never tells the app it's maximized.
+- An owned top-level window (a dialog) gets its owner's xdg_toplevel as parent, sent only when the toplevel or the
+  parent changes. Compositors float such windows over the parent, like WM_TRANSIENT_FOR on X11; before, resizable
+  dialogs (Photoshop / Illustrator New Document) were tiled into a strip and cut off.
+---
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 6e009cc2..44c7f9b9 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -305,6 +305,8 @@ struct wayland_surface
+         };
+     };
+     struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
++    /* wl14: the xdg_toplevel that xdg_toplevel_set_parent was last sent for, and the parent it got */
++    struct xdg_toplevel *parent_set_for, *parent_toplevel;
+ 
+     struct wayland_surface_config pending, requested, processing, current;
+     BOOL resizing;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index f0c8aed1..95aeac2a 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -172,6 +172,34 @@ static void reapply_cursor_clipping(void)
+     NtUserSetThreadDpiAwarenessContext(context);
+ }
+ 
++/* wl14: an owned top-level window (a dialog: Preferences, New Document, Save As) gets its Win32 owner's
++ * xdg_toplevel as xdg parent. That is how a Wayland compositor tells a dialog from a main window: Hyprland
++ * floats it centred over the parent instead of tiling it (X11 gets the same from WM_TRANSIENT_FOR). Without
++ * it a resizable dialog was tiled to a strip of the screen and its fixed layout was cut off. */
++static void wayland_surface_update_xdg_parent(HWND hwnd, struct wayland_surface *surface)
++{
++    struct xdg_toplevel *parent = NULL;
++    struct wayland_win_data *owner_data;
++    HWND owner;
++
++
++    if ((owner = NtUserGetWindowRelative(hwnd, GW_OWNER)) && owner != hwnd &&
++        (owner_data = wayland_win_data_get(owner)))
++    {
++        if (owner_data->wayland_surface && owner_data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
++            parent = owner_data->wayland_surface->xdg_toplevel;
++        wayland_win_data_release(owner_data);
++    }
++
++    /* a new xdg_toplevel starts without a parent: nothing to send for an unowned window */
++    if (surface->parent_set_for != surface->xdg_toplevel && !parent) return;
++    if (surface->parent_set_for == surface->xdg_toplevel && surface->parent_toplevel == parent) return;
++    TRACE("hwnd=%p owner=%p xdg parent %p\n", hwnd, owner, parent);
++    xdg_toplevel_set_parent(surface->xdg_toplevel, parent);
++    surface->parent_set_for = surface->xdg_toplevel;
++    surface->parent_toplevel = parent;
++}
++
+ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data, struct wayland_surface *owner_surface)
+ {
+     struct wayland_surface *surface;
+@@ -220,6 +248,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         break;
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
+         wayland_surface_make_toplevel(surface);
++        if (surface->xdg_toplevel) wayland_surface_update_xdg_parent(data->hwnd, surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+         wayland_surface_make_subsurface(surface, owner_surface);
+@@ -532,6 +561,34 @@ static void wayland_configure_window(HWND hwnd)
+     surface->processing = surface->requested;
+     memset(&surface->requested, 0, sizeof(surface->requested));
+ 
++    /* Tiling compositors (Hyprland) report a tiled window as maximized + tiled at the tile size. On Windows a
++     * maximized window always covers its monitor's work area, and apps with their own frame (Adobe) size their
++     * client area to that work area in WM_NCCALCSIZE: the window then shows one corner of a monitor-sized
++     * layout. The same holds for a real compositor maximize: it leaves out panels and gaps that the Win32 work
++     * area doesn't know about, and Wayland gives the window no position (Wine keeps the restored one), so the
++     * visible part of a work-area sized client was one corner (Photoshop maximized on a 4K screen: a grey box).
++     * A maximized config (tiled or not) whose size isn't the monitor work area (2 px slack) is treated as a
++     * normal window of that size, like X11 compositors that never tell the app it is maximized. */
++    if ((surface->processing.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
++                                      WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) == WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED &&
++        surface->processing.rect.right > surface->processing.rect.left &&
++        surface->processing.rect.bottom > surface->processing.rect.top)
++    {
++        RECT conf = map_rect_from_surface(surface, surface->processing.rect);
++        HMONITOR hmonitor;
++        MONITORINFO mi = {.cbSize = sizeof(mi)};
++
++        if ((hmonitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONEAREST)) &&
++            NtUserGetMonitorInfo(hmonitor, &mi) &&
++            (abs((int)(conf.right - conf.left) - (int)(mi.rcWork.right - mi.rcWork.left)) > 2 ||
++             abs((int)(conf.bottom - conf.top) - (int)(mi.rcWork.bottom - mi.rcWork.top)) > 2))
++        {
++            TRACE("hwnd=%p maximized %dx%d != monitor work area %s: treated as a normal window\n", hwnd,
++                  (int)(conf.right - conf.left), (int)(conf.bottom - conf.top), wine_dbgstr_rect(&mi.rcWork));
++            surface->processing.state &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
++        }
++    }
++
+     state = surface->processing.state;
+     /* Ignore size hints if we don't have a state that requires strict
+      * size adherence, in order to avoid spurious resizes. */
