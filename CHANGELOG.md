@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.7 - 2026-12-05
+
+- **Photoshop no longer freezes for seconds between pen strokes.** While a pen hovers over the canvas, it reports every movement, hundreds of times a second. Under Wine each report became two messages for Photoshop, and they were never merged the way plain mouse moves are. Photoshop fell behind, and the next stroke drew nothing until it had caught up: the faster the tablet and the longer the hover, the longer the freeze (#76, XP-Pen with OpenTabletDriver). Hover movements are now merged as on Windows; every point of a stroke still arrives. Tested with an emulated OpenTabletDriver tablet: after 4 seconds of hovering at 1000 reports a second Photoshop needed 10 more seconds to catch up, now none, with both WinTab and Windows Ink. Patch 0198.
+
+- **Photoshop dialogs open much faster.** Opening Layer Style took 1.3 to 2.2 s, now about 0.4 s. Photoshop's message hooks, window properties, window stacking and redraws each asked the Wine server far more often than needed; those answers are now cached or skipped when nothing changed (about 7 times fewer server requests in a dialog). Patches 0199-0207, contributed in #77, thank you.
+
+- **No more frosted grey boxes behind Photoshop's drag readout** on compositors that blur behind transparent windows (Hyprland), and Hyprland no longer gives keyboard focus to that readout or to tooltips. Patches 0208-0209, contributed in #77.
+
 ## 0.6.6 - 2026-12-04
 
 - **After Effects no longer crashes when you scrub a nested composition built from a layered PSD.** A text layer could report a glyph position hundreds of millions of pixels off the canvas, and After Effects crashed on its display thread while drawing it. Glyphs with impossible positions are now skipped, and texture sizes that would overflow are refused. Tested in two After Effects 2027 sessions on the composition that crashed before. Patch 0196, contributed in #78, thank you.
