@@ -1,0 +1,340 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Schedule late offscreen copies instead of waiting in the present.
+
+An offscreen (child window) Vulkan surface is copied to its toplevel right after the host present. Two late
+copies made sure the window ends up showing the frame: after a present tagged with a present id Wine waited for it
+to complete (vkWaitForPresentKHR, up to 100 ms), and after sparse presents it ran vkQueueWaitIdle + usleep(10 ms)
+and copied again, both inside vkQueuePresentKHR. DXVK presents every swapchain of a device from one submit thread,
+so each swapchain's wait delayed all the others. After Effects draws every panel through its own swapchain (~40):
+on X11 a present took 11 ms (p50, p90 21 ms), and a layout change showed the panels one after another over
+0.5-3 s.
+
+The late copies are now queued with a due time (copy at once, again after 3 ms when the present has an id, and
+after WINE_OFFSCREEN_RECOPY_US and four times that when presents are sparse). They run on whichever thread gets
+there first: the next present on any thread, or a thread about to wait for messages (wait_message caps its
+timeout at the next due copy). A posted internal message, WM_WINE_CLIENT_SURFACE_RECOPY, wakes the window's
+thread when the queue becomes non-empty; it never reaches the application.
+
+Checked: After Effects 2026 (X11/Xwayland, NVIDIA, DXVK), hand-driven sessions with the same full logging, before
+and after: present call p50 11 -> 1 ms, time inside presents 19.2 -> 5.5 s with 38% more presents, 90% of the
+panels of a layout change drawn 1,463 -> 504 ms (median of the >=20-panel redraws). Scripted run (Effects &
+Presets, panel collapses, workspace switch, Preferences): time inside presents 842 -> 193 ms; the unpatched run left
+a black block in a collapsed panel area that the patched run did not. Measured on the same code behind switches on
+a LinDobe 31a48b2 build; this series is rebased onto 0.6.7 without them.
+---
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 9eaa695f..7e9a847b 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2274,6 +2274,9 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     case WM_WINE_SETPIXELFORMAT:
+         set_window_pixel_format( hwnd, wparam, lparam );
+         return 0;
++    case WM_WINE_CLIENT_SURFACE_RECOPY:
++        client_surface_run_scheduled();  /* the wait that follows is capped at the next due copy */
++        return 0;
+     case WM_WINE_TRACKMOUSEEVENT:
+     {
+         TRACKMOUSEEVENT info;
+@@ -3435,8 +3438,38 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
+     process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
+     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
+ 
+-    do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+-    while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
++    for (;;)
++    {
++        /* run the scheduled offscreen copies that are due and wake up in time for the next one */
++        LARGE_INTEGER cap, *wait_abs = abs;
++        DWORD next = timeout ? client_surface_run_scheduled() : INFINITE;
++        BOOL capped = FALSE;
++
++        if (next != INFINITE)
++        {
++            NtQuerySystemTime( &now );
++            cap.QuadPart = now.QuadPart + (LONGLONG)next * 10000;
++            if (!abs || cap.QuadPart < abs->QuadPart)
++            {
++                wait_abs = &cap;
++                capped = TRUE;
++            }
++        }
++
++        do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), wait_abs );
++        while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
++
++        if (!capped || ret != STATUS_TIMEOUT) break;
++        if (abs)
++        {
++            NtQuerySystemTime( &now );
++            if (now.QuadPart >= abs->QuadPart)
++            {
++                client_surface_run_scheduled();
++                break;
++            }
++        }
++    }
+ 
+     if (HIWORD(ret)) /* is it an error code? */
+     {
+diff --git a/dlls/win32u/spy.c b/dlls/win32u/spy.c
+index c86d7944..8845575c 100644
+--- a/dlls/win32u/spy.c
++++ b/dlls/win32u/spy.c
+@@ -1127,7 +1127,7 @@ static const char * const CCMMessageTypeNames[SPY_MAX_CCMMSGNUM + 1] =
+     "CCM_SETNOTIFYWINDOW"
+ };
+ 
+-#define SPY_MAX_WINEMSGNUM   (WM_WINE_SETPIXELFORMAT - WM_WINE_DESTROYWINDOW)
++#define SPY_MAX_WINEMSGNUM   (WM_WINE_CLIENT_SURFACE_RECOPY - WM_WINE_DESTROYWINDOW)
+ static const char * const WINEMessageTypeNames[SPY_MAX_WINEMSGNUM + 1] =
+ {
+     "WM_WINE_DESTROYWINDOW",
+@@ -1144,6 +1144,7 @@ static const char * const WINEMessageTypeNames[SPY_MAX_WINEMSGNUM + 1] =
+     "WM_WINE_UPDATEWINDOWSTATE",
+     "WM_WINE_TRACKMOUSEEVENT",
+     "WM_WINE_SETPIXELFORMAT",
++    "WM_WINE_CLIENT_SURFACE_RECOPY",
+ };
+ 
+ #define SPY_MAX_WINE_DRIVER_MSGNUM (WM_WINE_SETCURSOR - WM_WINE_CLIPCURSOR)
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 785aee94..fb4c5b4f 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1965,6 +1965,7 @@ static void pace_offscreen_present( struct swapchain *swapchain )
+     swapchain->next_due_ns += period;
+ }
+ 
++
+ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
+ {
+@@ -2172,12 +2173,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     const VkPresentModeKHR *app_present_modes = NULL;
+     const VkPresentIdKHR *ids = NULL;
+     const VkPresentId2KHR *ids2 = NULL;
+-    BOOL can_wait = (device->extensions.has_VK_KHR_present_wait && device->p_vkWaitForPresentKHR) ||
+-                    (device->extensions.has_VK_KHR_present_wait2 && device->p_vkWaitForPresent2KHR);
+     VkResult res;
+ 
+     TRACE( "queue %p, present_info %p\n", queue, present_info );
+ 
++    client_surface_run_scheduled();  /* offscreen copies that came due */
++
+     if (present_info->swapchainCount > ARRAY_SIZE(swapchains_buffer) &&
+         !(swapchains = malloc( present_info->swapchainCount * sizeof(*swapchains) )))
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -2232,16 +2233,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+         VkResult swapchain_res = present_info->pResults ? present_info->pResults[i] : res;
+         struct surface *surface = swapchain->surface;
+-        BOOL will_wait = FALSE;
+         RECT client_rect;
+ 
+         if (surface->is_vkd3d && swapchain_res >= VK_SUCCESS)
+             NtUserSetProp( surface->hwnd, vkd3d_surface_prop, surface->client );
+ 
+-        if (surface->client->offscreen && can_wait && res >= VK_SUCCESS)
+-            will_wait = (ids && i < ids->swapchainCount && ids->pPresentIds && ids->pPresentIds[i]) ||
+-                        (ids2 && i < ids2->swapchainCount && ids2->pPresentIds && ids2->pPresentIds[i]);
+-        if (!will_wait) client_surface_present( surface->client );
++        client_surface_present( surface->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+         if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))
+@@ -2264,38 +2261,37 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     /* Offscreen surfaces are copied to their toplevel right after the host present, but the
+      * host driver may complete the present asynchronously, so that copy can pick up the
+      * previous frame. An app that only presents on change then stays one frame behind for
+-     * good. When the app tags its presents with present ids (DXVK and vkd3d-proton do),
+-     * wait for that present to complete and copy again. When presents are sparse, copy once
+-     * more after a short wait in both cases: a completed present wait does not mean the
+-     * offscreen window already shows that frame (Premiere's Essential Sound panel kept its
+-     * old view after a waited copy, and a later copy with no new present showed the new one). */
++     * good. When the app tags its presents with present ids (DXVK and vkd3d-proton do), copy
++     * again shortly after. When presents are sparse, copy again after a short delay and once
++     * more later: a completed present does not mean the offscreen window already shows that
++     * frame (Premiere's Essential Sound panel kept its old view after a waited copy, and a
++     * later copy with no new present showed the new one). These late copies are scheduled,
++     * not waited for here: DXVK presents every swapchain of a device from one thread, and a
++     * wait or sleep at each present delayed every other swapchain (After Effects' ~40 panels
++     * appeared one after another). */
+     if (res >= VK_SUCCESS)
+     {
+         static int delay_us = -1;
+-        DWORD now = NtGetTickCount();
++        DWORD now = NtGetTickCount(), delay_ms;
+         BOOL recopy = FALSE;
+ 
++        if (delay_us < 0)
++        {
++            const char *env = getenv( "WINE_OFFSCREEN_RECOPY_US" );
++            delay_us = env ? atoi( env ) : 10000;
++        }
++        delay_ms = (delay_us + 999) / 1000;
++
+         for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+         {
+             struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+             uint64_t id = 0;
+-            BOOL waited = FALSE;
+ 
+             if (!swapchain->surface->client->offscreen) continue;
+             if (ids && i < ids->swapchainCount && ids->pPresentIds) id = ids->pPresentIds[i];
+             else if (ids2 && i < ids2->swapchainCount && ids2->pPresentIds) id = ids2->pPresentIds[i];
+ 
+-            if (id && device->extensions.has_VK_KHR_present_wait && device->p_vkWaitForPresentKHR)
+-                waited = device->p_vkWaitForPresentKHR( device->host.device, present_info->pSwapchains[i], id,
+-                                                        100000000 ) == VK_SUCCESS;
+-            else if (id && device->extensions.has_VK_KHR_present_wait2 && device->p_vkWaitForPresent2KHR)
+-            {
+-                VkPresentWait2InfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+-                                              .presentId = id, .timeout = 100000000};
+-                waited = device->p_vkWaitForPresent2KHR( device->host.device, present_info->pSwapchains[i], &info ) == VK_SUCCESS;
+-            }
+-
+-            if (waited || (id && can_wait)) client_surface_present( swapchain->surface->client );
++            if (id) client_surface_schedule_present( swapchain->surface->client, 3 );
+             if (now - swapchain->last_present > 25) recopy = TRUE;
+             swapchain->last_present = now;
+ 
+@@ -2303,20 +2299,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+                                                   app_present_modes[i] : swapchain->app_mode ))
+                 pace_offscreen_present( swapchain );
+         }
+-        if (delay_us < 0)
+-        {
+-            const char *env = getenv( "WINE_OFFSCREEN_RECOPY_US" );
+-            delay_us = env ? atoi( env ) : 10000;
+-        }
+-        if (recopy && delay_us)
++        for (uint32_t i = 0; recopy && delay_ms && i < present_info->swapchainCount; i++)
+         {
+-            device->p_vkQueueWaitIdle( queue->host.queue );
+-            usleep( delay_us );
+-            for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+-            {
+-                struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-                if (swapchain->surface->client->offscreen) client_surface_present( swapchain->surface->client );
+-            }
++            struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
++            if (!swapchain->surface->client->offscreen) continue;
++            client_surface_schedule_present( swapchain->surface->client, delay_ms );
++            client_surface_schedule_present( swapchain->surface->client, 4 * delay_ms );
+         }
+     }
+ 
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 50a3f49f..24f28ab2 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -358,6 +358,8 @@ extern void client_surface_update( struct client_surface *surface );
+ extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
+ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
+ extern void present_offscreen_client_surfaces( HWND toplevel );
++extern void client_surface_schedule_present( struct client_surface *surface, DWORD delay_ms );
++extern DWORD client_surface_run_scheduled(void);
+ extern const WCHAR vkd3d_surface_prop[];
+ extern void use_window_client_surface( struct client_surface *surface, BOOL use );
+ extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 585c6dc6..6361ae31 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -497,6 +497,83 @@ void client_surface_present( struct client_surface *surface )
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/* Scheduled copies of offscreen client surfaces to their toplevel. Late copies (after a present completed, or
++ * after sparse presents) used to sleep inside the present call; DXVK presents every swapchain of a device from one
++ * thread, so each panel of an application with many swapchains waited for the previous panel's sleep. They are
++ * now queued with a due time and run by whichever thread gets there first: the next present on any thread, or a
++ * thread about to wait for messages (wait_message caps its timeout at the next due time). A posted internal
++ * message wakes the window's thread when the queue becomes non-empty. */
++
++static pthread_mutex_t scheduled_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct
++{
++    struct client_surface *surface;  /* holds a reference */
++    DWORD due;                       /* NtGetTickCount() time */
++} scheduled_copies[128];
++static LONG scheduled_count;
++
++void client_surface_schedule_present( struct client_surface *surface, DWORD delay_ms )
++{
++    DWORD due = NtGetTickCount() + delay_ms;
++    HWND hwnd = surface->hwnd;
++    BOOL wake = FALSE;
++    LONG i;
++
++    if (!hwnd) return;
++    pthread_mutex_lock( &scheduled_lock );
++    for (i = 0; i < scheduled_count; i++)
++    {
++        LONG diff = (LONG)(scheduled_copies[i].due - due);
++        if (scheduled_copies[i].surface == surface && diff >= -2 && diff <= 2) break;  /* same copy already queued */
++    }
++    if (i == scheduled_count && scheduled_count < ARRAY_SIZE(scheduled_copies))
++    {
++        client_surface_add_ref( surface );
++        scheduled_copies[scheduled_count].surface = surface;
++        scheduled_copies[scheduled_count].due = due;
++        wake = !scheduled_count;
++        InterlockedExchange( &scheduled_count, scheduled_count + 1 );
++    }
++    pthread_mutex_unlock( &scheduled_lock );
++
++    TRACE( "%s due in %u ms%s\n", debugstr_client_surface( surface ), delay_ms, wake ? ", waking" : "" );
++    if (wake) NtUserPostMessage( hwnd, WM_WINE_CLIENT_SURFACE_RECOPY, 0, 0 );
++}
++
++/* runs the copies that are due; returns the ms until the next one, or INFINITE when none is queued */
++DWORD client_surface_run_scheduled(void)
++{
++    struct client_surface *run[ARRAY_SIZE(scheduled_copies)];
++    DWORD now, next = INFINITE;
++    unsigned int count = 0, i;
++
++    if (!ReadNoFence( &scheduled_count )) return INFINITE;
++
++    now = NtGetTickCount();
++    pthread_mutex_lock( &scheduled_lock );
++    for (i = 0; i < scheduled_count;)
++    {
++        LONG left = (LONG)(scheduled_copies[i].due - now);
++        if (left <= 0)
++        {
++            run[count++] = scheduled_copies[i].surface;
++            scheduled_copies[i] = scheduled_copies[scheduled_count - 1];
++            InterlockedExchange( &scheduled_count, scheduled_count - 1 );
++            continue;
++        }
++        if ((DWORD)left < next) next = left;
++        i++;
++    }
++    pthread_mutex_unlock( &scheduled_lock );
++
++    for (i = 0; i < count; i++)
++    {
++        client_surface_present( run[i] );
++        client_surface_release( run[i] );
++    }
++    return next;
++}
++
+ /* Re-copy offscreen client surfaces (Vulkan / OpenGL content presented into a child or
+  * layered window) to their toplevel. Their content is only copied at present time, so a
+  * later flush of the GDI window surface would otherwise overwrite it for good. */
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 5a40190c..4aa70670 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -651,6 +651,7 @@ enum wine_internal_message
+     WM_WINE_UPDATEWINDOWSTATE,
+     WM_WINE_TRACKMOUSEEVENT,
+     WM_WINE_SETPIXELFORMAT,
++    WM_WINE_CLIENT_SURFACE_RECOPY,  /* run scheduled copies of offscreen client surfaces */
+     WM_WINE_FIRST_DRIVER_MSG = 0x80001000,  /* range of messages reserved for the USER driver */
+     WM_WINE_CLIPCURSOR = 0x80001ff0, /* internal driver notification messages */
+     WM_WINE_SETCURSOR,

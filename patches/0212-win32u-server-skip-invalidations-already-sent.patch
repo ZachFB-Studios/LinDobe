@@ -1,0 +1,246 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u/server: Skip invalidations that are already sent.
+
+Every InvalidateRect/RedrawWindow(RDW_INVALIDATE) is a server round trip. After Effects invalidates the same
+toolbar rectangles hundreds of times in a row: 13.9k redraw_window per short session on X11, 27k with the Wayland
+driver, ~72% of them already invalid. An update region only grows until something validates it, moves or reshapes
+a window, so the server now keeps desktop_shm->paint_serial, changed whenever an update region may shrink or move
+(set_update_region except pure growth), erase/frame paint flags are cleared, or a window's position, style,
+parent or region changes. win32u remembers the last plain invalidations of each thread (RDW_INVALIDATE with
+ERASE/FRAME/ALLCHILDREN/NOCHILDREN, one rectangle or the whole window) with the serial, and skips one covered by
+an earlier one (same window and flags, rectangle inside, or the earlier one was the whole window) while the
+serial is unchanged. Validation and internal paint are never skipped. Protocol 969 -> 970.
+
+Checked: After Effects UI thread redraw_window 8,911 -> 2,071 per minute (same runs as 0210); no missing repaints
+seen in the sessions.
+---
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 77f68fd2..f1853b9d 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1719,9 +1719,69 @@ static BOOL is_window_hidden_locally( HWND hwnd )
+     return FALSE;
+ }
+ 
++/* Invalidations already sent by this thread. Update regions only grow until something validates, moves or
++ * reshapes a window, and the server changes desktop_shm->paint_serial whenever that happens (or erase/frame flags
++ * are cleared). While the serial is unchanged, an invalidation covered by one already sent (same window and flags,
++ * rectangle inside the earlier one, or the earlier one was the whole window) cannot change anything. Only plain
++ * invalidations are cached, never validation or internal paint. */
++struct invalidate_entry
++{
++    HWND   hwnd;
++    UINT   flags;
++    BOOL   whole;
++    RECT   rect;
++    UINT64 serial;
++};
++static __thread struct invalidate_entry invalidate_cache[32];
++static __thread unsigned int invalidate_cache_next;
++
++static BOOL get_paint_serial( UINT64 *serial )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const desktop_shm_t *desktop_shm;
++    NTSTATUS status;
++
++    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
++        *serial = desktop_shm->paint_serial;
++    return !status;
++}
++
++static BOOL invalidate_is_cacheable( HWND hwnd, UINT flags, UINT count )
++{
++    if (!hwnd || count > 1 || !(flags & RDW_INVALIDATE)) return FALSE;
++    return !(flags & ~(RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_NOCHILDREN));
++}
++
++static BOOL invalidate_already_sent( HWND hwnd, UINT flags, const RECT *rects, UINT count, UINT64 serial )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(invalidate_cache); i++)
++    {
++        const struct invalidate_entry *e = &invalidate_cache[i];
++        if (e->hwnd != hwnd || e->flags != flags || e->serial != serial) continue;
++        if (e->whole) return TRUE;
++        if (count && rects[0].left >= e->rect.left && rects[0].top >= e->rect.top &&
++            rects[0].right <= e->rect.right && rects[0].bottom <= e->rect.bottom) return TRUE;
++    }
++    return FALSE;
++}
++
++static void invalidate_remember( HWND hwnd, UINT flags, const RECT *rects, UINT count, UINT64 serial )
++{
++    struct invalidate_entry *e = &invalidate_cache[invalidate_cache_next++ % ARRAY_SIZE(invalidate_cache)];
++
++    e->hwnd = hwnd;
++    e->flags = flags;
++    e->whole = !count;
++    if (count) e->rect = rects[0];
++    e->serial = serial;
++}
++
+ static BOOL redraw_window_rects( HWND hwnd, UINT flags, const RECT *rects, UINT count )
+ {
+-    BOOL ret;
++    BOOL ret, cacheable = FALSE;
++    UINT64 serial = 0;
+ 
+     if (!(flags & (RDW_INVALIDATE|RDW_VALIDATE|RDW_INTERNALPAINT|RDW_NOINTERNALPAINT)))
+         return TRUE;  /* nothing to do */
+@@ -1730,6 +1790,12 @@ static BOOL redraw_window_rects( HWND hwnd, UINT flags, const RECT *rects, UINT
+      * don't ask it. Photoshop invalidates hundreds of hidden child windows while it builds a dialog. */
+     if (hwnd && is_window_hidden_locally( hwnd )) return TRUE;
+ 
++    if (invalidate_is_cacheable( hwnd, flags, count ) && get_paint_serial( &serial ))
++    {
++        if (invalidate_already_sent( hwnd, flags, rects, count, serial )) return TRUE;
++        cacheable = TRUE;
++    }
++
+     SERVER_START_REQ( redraw_window )
+     {
+         req->window = wine_server_user_handle( hwnd );
+@@ -1738,6 +1804,8 @@ static BOOL redraw_window_rects( HWND hwnd, UINT flags, const RECT *rects, UINT
+         ret = !wine_server_call_err( req );
+     }
+     SERVER_END_REQ;
++    /* the serial was read before the request: anything that shrank a region since then changed it */
++    if (ret && cacheable) invalidate_remember( hwnd, flags, rects, count, serial );
+     return ret;
+ }
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 3ffbabc2..dad868c8 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1005,6 +1005,7 @@ typedef volatile struct
+     unsigned char        keystate[256];
+     unsigned __int64     monitor_serial;
+     unsigned __int64     keystate_serial;
++    unsigned __int64     paint_serial;
+ } desktop_shm_t;
+ 
+ typedef volatile struct
+@@ -7241,6 +7242,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 969
++#define SERVER_PROTOCOL_VERSION 970
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 323a8cae..25e3fccd 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1021,6 +1021,7 @@ typedef volatile struct
+     unsigned char        keystate[256];    /* asynchronous key state */
+     unsigned __int64     monitor_serial;   /* winstation monitor update counter */
+     unsigned __int64     keystate_serial;  /* keystate update counter */
++    unsigned __int64     paint_serial;     /* changes when an update region may shrink or move, or paint flags clear */
+ } desktop_shm_t;
+ 
+ typedef volatile struct
+diff --git a/server/window.c b/server/window.c
+index 000363b1..5a6b1299 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -1522,9 +1522,25 @@ done:
+ }
+ 
+ 
++/* desktop_shm->paint_serial: win32u skips an invalidation already covered by one it sent at the same serial. It
++ * changes whenever an update region may shrink or move (any set_update_region except pure growth), erase/frame
++ * paint flags are cleared, or a window's geometry, style, parent or shape changes. */
++static int update_region_growing;
++
++static void bump_paint_serial( struct desktop *desktop )
++{
++    if (!desktop || !desktop->shared) return;
++    SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
++    {
++        shared->paint_serial++;
++    }
++    SHARED_WRITE_END;
++}
++
+ /* set a region as new update region for the window */
+ static void set_update_region( struct window *win, struct region *region )
+ {
++    if (!update_region_growing) bump_paint_serial( win->desktop );
+     if (region && !is_region_empty( region ))
+     {
+         if (!win->update_region) inc_window_paint_count( win, 1 );
+@@ -1553,7 +1569,9 @@ static int add_update_region( struct window *win, struct region *region )
+         free_region( region );
+         return 0;
+     }
++    update_region_growing = 1;
+     set_update_region( win, region );
++    update_region_growing = 0;
+     return 1;
+ }
+ 
+@@ -1620,6 +1638,7 @@ static void validate_non_client( struct window *win )
+             free_region( tmp );
+     }
+     win->paint_flags &= ~PAINT_NONCLIENT;
++    bump_paint_serial( win->desktop );
+ }
+ 
+ 
+@@ -1723,7 +1742,11 @@ static void redraw_window( struct window *win, struct region *region, unsigned i
+                 set_update_region( win, tmp );
+             }
+             if (flags & RDW_NOFRAME) validate_non_client( win );
+-            if (flags & RDW_NOERASE) win->paint_flags &= ~(PAINT_ERASE | PAINT_DELAYED_ERASE);
++            if (flags & RDW_NOERASE)
++            {
++                win->paint_flags &= ~(PAINT_ERASE | PAINT_DELAYED_ERASE);
++                bump_paint_serial( win->desktop );
++            }
+         }
+     }
+ 
+@@ -2365,6 +2388,7 @@ DECL_HANDLER(set_parent)
+     }
+     reply->old_parent  = win->parent->handle;
+     reply->full_parent = parent ? parent->handle : 0;
++    bump_paint_serial( win->desktop );
+     set_parent_window( win, parent );
+ }
+ 
+@@ -2505,6 +2529,7 @@ DECL_HANDLER(set_window_info)
+         set_error( STATUS_ACCESS_DENIED );
+         return;
+     }
++    if (req->offset == GWL_STYLE || req->offset == GWL_EXSTYLE) bump_paint_serial( win->desktop );
+ 
+     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+     {
+@@ -2766,6 +2791,7 @@ DECL_HANDLER(set_window_pos)
+     unsigned int flags = req->swp_flags, old_style;
+ 
+     if (!win) return;
++    bump_paint_serial( win->desktop );
+     if (!win->parent) flags |= SWP_NOZORDER;  /* no Z order for the desktop */
+ 
+     if (!(flags & SWP_NOZORDER))
+@@ -3050,6 +3076,7 @@ DECL_HANDLER(set_window_region)
+     struct window *win = get_window( req->window );
+ 
+     if (!win) return;
++    bump_paint_serial( win->desktop );
+ 
+     if (get_req_data_size())  /* no data means remove the region completely */
+     {
+@@ -3130,6 +3157,7 @@ DECL_HANDLER(get_update_region)
+         if (reply->flags & UPDATE_ERASE)
+         {
+             win->paint_flags &= ~(PAINT_ERASE | PAINT_DELAYED_ERASE);
++            bump_paint_serial( win->desktop );
+             /* desktop window only gets erased, not repainted */
+             if (is_desktop_window(win)) validate_whole_window( win );
+         }

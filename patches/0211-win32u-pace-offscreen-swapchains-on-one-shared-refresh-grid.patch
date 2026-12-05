@@ -1,0 +1,62 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Pace offscreen swapchains on one shared refresh grid.
+
+Offscreen swapchains are created IMMEDIATE on the host and paced in Wine when the application asked for FIFO.
+The pacing slept per swapchain inside every present; with all of a DXVK device's swapchains presented from one
+thread, one panel's vsync sleep held back every other panel. Pace like FIFO instead: refresh intervals on one
+monotonic grid, each swapchain shows at most one new frame per interval, may run one interval ahead (a spare
+image), and only a swapchain that is further ahead sleeps, until its interval starts. Swapchains never wait for
+each other, and a single swapchain presenting continuously is still held to the refresh rate.
+
+Checked: After Effects panel redraws (same runs as 0210): the 16-22 ms sleeps between panel presents are gone.
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index fb4c5b4f..846f9289 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -164,7 +164,7 @@ struct swapchain
+     DWORD last_present;  /* tick count of the previous present, for offscreen re-copies */
+     BOOL paced;
+     VkPresentModeKHR app_mode;
+-    uint64_t next_due_ns;
++    uint64_t pace_index; /* refresh interval of the last paced present (shared pacing grid) */
+ };
+ 
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+@@ -1952,17 +1952,20 @@ static BOOL host_surface_supports_present_mode( struct vulkan_instance *instance
+     return FALSE;
+ }
+ 
+-static void pace_offscreen_present( struct swapchain *swapchain )
++/* Pacing like FIFO: each swapchain may show one new frame per refresh, all swapchains on the same refresh grid,
++ * and a present only blocks once the swapchain is a refresh ahead (a spare image). DXVK presents every swapchain
++ * of a device from one thread, so a per-swapchain sleep at every present held back all the other swapchains. */
++static void pace_offscreen_present_grid( struct swapchain *swapchain )
+ {
+-    uint64_t period = offscreen_frame_period_ns(), now = monotonic_ns();
++    uint64_t period = offscreen_frame_period_ns(), now = monotonic_ns(), index = now / period;
+ 
+-    if (!swapchain->next_due_ns || now > swapchain->next_due_ns + period)
++    if (swapchain->pace_index < index) swapchain->pace_index = index;
++    else swapchain->pace_index++;
++    if (swapchain->pace_index > index + 1)
+     {
+-        swapchain->next_due_ns = now + period;
+-        return;
++        uint64_t start = (swapchain->pace_index - 1) * period;
++        if (start > now) usleep( (start - now) / 1000 );
+     }
+-    if (now < swapchain->next_due_ns) usleep( (swapchain->next_due_ns - now) / 1000 );
+-    swapchain->next_due_ns += period;
+ }
+ 
+ 
+@@ -2297,7 +2300,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+ 
+             if (swapchain->paced && is_fifo_mode( app_present_modes && i < ARRAY_SIZE(host_modes) ?
+                                                   app_present_modes[i] : swapchain->app_mode ))
+-                pace_offscreen_present( swapchain );
++                pace_offscreen_present_grid( swapchain );
+         }
+         for (uint32_t i = 0; recopy && delay_ms && i < present_info->swapchainCount; i++)
+         {
