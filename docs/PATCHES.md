@@ -167,5 +167,6 @@ to WineHQ; help with that is very welcome.
 | 0207 | win32u | RedrawWindow of a window known to be hidden is not sent to the server. Contributed (#77) |
 | 0208 | winex11 | Unmanaged windows are typed `_NET_WM_WINDOW_TYPE_UTILITY` instead of DIALOG, so Hyprland no longer focuses Photoshop's drag readout and tooltips. Contributed (#77) |
 | 0209 | win32u | Click-through layered popups get an X window cut to the pixels they draw: no frosted boxes behind Photoshop's drag readout on blurring compositors. Contributed (#77) |
+| 0210 | dwrite | Translate glyph bounds in 64-bit arithmetic and skip glyphs whose translated rectangle cannot be represented. Test: `tests/dwrite/glyph-origin.c` |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

@@ -1,0 +1,93 @@
+dwrite: Check translated glyph bounds before narrowing to RECT.
+
+A glyph origin may fit in an int while adding it to an edge of the
+glyph's box overflows the corresponding RECT coordinate. This happens
+before the bitmap size check added by patch 0196 and could reject an
+otherwise drawable run after a glyph's bounds wrap.
+
+Translate all four edges in 64-bit arithmetic and skip the glyph if
+its box is empty or cannot be represented as a RECT. Use the same check
+in bounds calculation and rasterization.
+
+Test: tests/dwrite/glyph-origin.c. A caret positioned near INT_MIN
+used to cause the run to be rejected. With this change the preceding
+valid glyph's bounds and bitmap match the control.
+
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -5864,6 +5864,20 @@
+     return TRUE;
+ }
+ 
++static BOOL glyphrunanalysis_offset_bounds(const RECT *bounds, int x, int y, RECT *offset)
++{
++    INT64 left = (INT64)bounds->left + x;
++    INT64 top = (INT64)bounds->top + y;
++    INT64 right = (INT64)bounds->right + x;
++    INT64 bottom = (INT64)bounds->bottom + y;
++
++    if (left >= right || top >= bottom || left < INT_MIN || top < INT_MIN || right > INT_MAX || bottom > INT_MAX)
++        return FALSE;
++
++    SetRect(offset, left, top, right, bottom);
++    return TRUE;
++}
++
+ static BOOL glyphrunanalysis_get_bitmap_size(const RECT *bounds, DWRITE_TEXTURE_TYPE type, UINT32 *size)
+ {
+     INT64 width = (INT64)bounds->right - bounds->left;
+@@ -5901,20 +5915,22 @@
+     for (i = 0; i < analysis->run.glyphCount; i++) {
+         RECT *bbox = &glyph_bitmap.bbox;
+         UINT32 bitmap_size;
++        RECT offset;
+         int x, y;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+         if (!glyphrunanalysis_split_origin(analysis, &analysis->origins[i], &x, &y, &glyph_bitmap.subpixel_x))
+             continue;
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
++        if (!glyphrunanalysis_offset_bounds(bbox, x, y, &offset))
++            continue;
+ 
+         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
+             (bbox->bottom - bbox->top);
+         if (bitmap_size > analysis->max_glyph_bitmap_size)
+             analysis->max_glyph_bitmap_size = bitmap_size;
+ 
+-        OffsetRect(bbox, x, y);
+-        UnionRect(&run_bounds, &run_bounds, bbox);
++        UnionRect(&run_bounds, &run_bounds, &offset);
+     }
+ 
+     if (!glyphrunanalysis_get_bitmap_size(&run_bounds, analysis->texture_type, &size))
+@@ -5993,6 +6009,7 @@
+     for (i = 0; i < analysis->run.glyphCount; ++i)
+     {
+         BYTE *src = glyph_bitmap.buf, *dst;
++        RECT offset;
+         int x, y, width, height, origin_x, origin_y;
+         unsigned int is_1bpp;
+ 
+@@ -6001,7 +6018,7 @@
+             continue;
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+-        if (IsRectEmpty(bbox))
++        if (!glyphrunanalysis_offset_bounds(bbox, origin_x, origin_y, &offset))
+             continue;
+ 
+         width = bbox->right - bbox->left;
+@@ -6016,10 +6033,8 @@
+             continue;
+         }
+ 
+-        OffsetRect(bbox, origin_x, origin_y);
+-
+         /* blit to analysis bitmap */
+-        dst = get_pixel_ptr(analysis->bitmap, analysis->texture_type, bbox, &analysis->bounds);
++        dst = get_pixel_ptr(analysis->bitmap, analysis->texture_type, &offset, &analysis->bounds);
+ 
+         if (is_1bpp) {
+             /* convert 1bpp to 8bpp/24bpp */
