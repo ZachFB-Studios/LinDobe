@@ -42,7 +42,7 @@ int wmain(int argc, WCHAR **argv)
     IDWriteFactory2 *factory;
     IDWriteFontFile *font_file;
     IDWriteFontFace *face;
-    const UINT32 characters[] = {'A', 'A'};
+    const UINT32 characters[] = {'A', '^'};
     const FLOAT advances[] = {24.0f, 24.0f};
     DWRITE_GLYPH_OFFSET offsets[] = {{0.0f, 0.0f}, {NAN, 0.0f}};
     UINT16 indices[2];
@@ -95,15 +95,25 @@ int wmain(int argc, WCHAR **argv)
     offsets[1].advanceOffset = 0.0f;
     offsets[1].ascenderOffset = -500000000.0f;
     hr = render(factory, &run, actual, &actual_bounds);
-    IDWriteFontFace_Release(face);
-    IDWriteFontFile_Release(font_file);
-    IDWriteFactory2_Release(factory);
-
     if (hr != E_INVALIDARG)
     {
         printf("Expected DirectWrite to reject oversized texture bounds, got %#lx.\n", (unsigned long)hr);
         return 1;
     }
     puts("DirectWrite rejected oversized texture bounds.");
+
+    offsets[1].ascenderOffset = 2147483648.0f;
+    memset(actual, 0, sizeof(actual));
+    hr = render(factory, &run, actual, &actual_bounds);
+    IDWriteFontFace_Release(face);
+    IDWriteFontFile_Release(font_file);
+    IDWriteFactory2_Release(factory);
+
+    if (FAILED(hr) || !EqualRect(&expected_bounds, &actual_bounds) || memcmp(expected, actual, sizeof(expected)))
+    {
+        printf("The glyph with overflowing bounds changed the control glyph: %#lx.\n", (unsigned long)hr);
+        return 1;
+    }
+    puts("The valid glyph rendered unchanged alongside a glyph whose translated bounds overflow.");
     return 0;
 }
