@@ -269,6 +269,12 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   blanks the caller's buffer; winex11 prints "Return proper size" once. Photoshop 2027 with WinTab polls
   WTPacketsGet + WTInfoW(0,0,NULL) in a tight loop while a pen draws (#76). One stroke: 85,654 driver calls -> 15;
   pressure unchanged.
+- 0198 (2026-12-04): server: a hover WM_POINTERUPDATE merges with the last queued one of the same pointer (same
+  window and flags), and WM_MOUSEMOVE merges past hover updates. A hovering pen queued an update and a mouse move
+  per report, alternating, so nothing merged; Photoshop 2027 fell behind and the next stroke waited for the
+  backlog (#76: "draws a while, then freezes for seconds", XP-Pen + OpenTabletDriver Artist Mode). Emulated pen,
+  4 s hover: backlog 2.5 s (500 Hz) / 10.2 s (1000 Hz) -> 0; strokes after a hover drew nothing for 1.0-2.7 s ->
+  0.1 s, WinTab and Ink. Touching updates are not merged.
 - 0199 (2026-12-03, #77, contributed): win32u/server: hook chains are cached per thread while the queue's hooks_serial
   (shared memory) is unchanged, and NotifyWinEvent skips events outside the range of the thread's WinEvent hooks (also
   in the queue's shared memory). Photoshop's WH_CALLWNDPROC(+RET) hooks made every SendMessage cost 3 server round

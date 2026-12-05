@@ -155,5 +155,17 @@ to WineHQ; help with that is very welcome.
 | 0195 | server | `wineserver -k` reaches a server in another pid namespace (another Flatpak sandbox, where the lock owner's pid reads as 0) through a `kill` FIFO in the server directory: `adobewine off` stops Wine from any sandbox (#63). Test: unshare -Upf --map-current-user wineserver -k |
 | 0196 | dwrite | Skip glyphs with unrepresentable origins and reject texture dimensions that overflow bitmap size or offset calculations. Test: `tests/dwrite/glyph-origin.c` |
 | 0197 | wintab32 | `WTInfo(0)` (the largest record size) is answered from a 500 ms cache, and `WTPacketsGet` on an empty queue leaves the caller's buffer alone; the "Return proper size" fixme prints once. Photoshop 2027 with WinTab polls both in a tight loop while a pen draws: one stroke made 85,654 calls into the X11 driver before, 15 after; pressure unchanged (#76). |
+| 0198 | server | A pen's hover `WM_POINTERUPDATE` merges with the last queued one of the same pointer, and `WM_MOUSEMOVE` merges past hover updates, as Windows coalesces them. A hovering pen queued an update and a mouse move per report, so nothing merged; Photoshop fell behind and the next stroke drew nothing for seconds (#76). Updates while touching are kept. Emulated OpenTabletDriver pen hovering 4 s at 1000 Hz: backlog 10.2 s -> 0 |
+| 0199 | win32u, server | Hook chains are cached per thread while the queue's hook serial is unchanged; NotifyWinEvent skips events outside the thread's WinEvent hook range. Hooked SendMessage 43.75 -> 0.93 us. One-shot hooks that unhook themselves behave as before. Contributed (#77) |
+| 0200 | win32u, server | GetProp results are cached per thread while the window's prop serial is unchanged: 8.38 -> 0.10 us. Contributed (#77) |
+| 0201 | win32u | Owned popups already in place are not restacked when their owner is raised: 763 -> 79 us for 13 popups. Contributed (#77) |
+| 0202 | winex11 | The owned-popup scan runs only when a managed window has an owner. Contributed (#77) |
+| 0203 | winex11 | The visible window above is found from one window list instead of one request per hidden window. Contributed (#77) |
+| 0204 | win32u, server | Activating a window raises it only when a visible, unowned, non-topmost window is above it (one round trip). Contributed (#77) |
+| 0205 | win32u | `WM_SETTEXT` with unchanged text skips the server and the driver. Contributed (#77) |
+| 0206 | win32u | Child create/destroy/reparent/show updates the top-level window only when the child can change it (layered or GL/Vulkan). Contributed (#77) |
+| 0207 | win32u | RedrawWindow of a window known to be hidden is not sent to the server. Contributed (#77) |
+| 0208 | winex11 | Unmanaged windows are typed `_NET_WM_WINDOW_TYPE_UTILITY` instead of DIALOG, so Hyprland no longer focuses Photoshop's drag readout and tooltips. Contributed (#77) |
+| 0209 | win32u | Click-through layered popups get an X window cut to the pixels they draw: no frosted boxes behind Photoshop's drag readout on blurring compositors. Contributed (#77) |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

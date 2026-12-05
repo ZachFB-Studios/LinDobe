@@ -1,0 +1,96 @@
+From: le-birnes
+Subject: [PATCH] server: Merge hover pointer updates, and let mouse moves merge past them.
+
+A pen reports every movement while it hovers, hundreds of times a second, and each report queues a
+WM_POINTERUPDATE plus a WM_MOUSEMOVE from the X pointer. The two alternate in the queue, so neither ever
+merged: merge_mousemove only looks at the last message. Photoshop 2027 reads them more slowly than they
+arrive, so the backlog grew while the pen hovered and the next stroke drew nothing until it was drained
+(public #76, OpenTabletDriver on XWayland). Windows coalesces pointer updates like mouse moves.
+
+- A WM_POINTERUPDATE of a pointer not in contact merges with the last queued one of the same pointer and
+  window with the same flags, skipping mouse moves and raw input in between.
+- A WM_MOUSEMOVE merges past such hover updates.
+- Updates while touching are left alone: every point of a stroke still arrives.
+
+Photoshop 2027, KWin Wayland, emulated OpenTabletDriver Artist Mode pen hovering 4 s: backlog after the
+hover 2.5 s at 500 Hz and 10.2 s at 1000 Hz -> 0.0 s; wineserver CPU 37% -> 18% at 1000 Hz. Strokes after a
+hover: nothing drawn for the first 1.0-2.7 s -> 0.1 s, with WinTab and with Windows Ink.
+
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -807,6 +807,13 @@
+     return id;
+ }
+ 
++/* a queued WM_POINTERUPDATE of a pointer that is not touching (a hovering pen) */
++static int is_hover_pointerupdate( const struct message *msg )
++{
++    return msg->msg == WM_POINTERUPDATE && msg->type == MSG_HARDWARE && !msg->result &&
++           !(HIWORD(msg->wparam) & (POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_NEW));
++}
++
+ /* lookup an already queued mouse message that matches the message, window and type */
+ static struct message *find_mouse_message( struct thread_input *input, const struct message *msg )
+ {
+@@ -817,6 +824,9 @@
+     {
+         prev = LIST_ENTRY( ptr, struct message, entry );
+         if (prev->msg >> 31) continue; /* ignore internal messages */
++        /* a pen queues a pointer update and a mouse move for each report: let the moves merge past
++         * hover updates, which merge with each other (see merge_pointerupdate) */
++        if (msg->msg == WM_MOUSEMOVE && is_hover_pointerupdate( prev )) continue;
+         if (prev->msg != WM_INPUT) break;
+     }
+     if (!ptr) return NULL;
+@@ -881,6 +891,43 @@
+     return 1;
+ }
+ 
++/* try to merge a hover WM_POINTERUPDATE with the last queued one of the same pointer, as Windows
++ * coalesces pointer updates. A pen reports every movement while it hovers, hundreds of times a
++ * second; queued one by one they pile up faster than the application reads them, and the next
++ * stroke waits until the backlog is drained. Updates while touching keep every point. */
++static int merge_pointerupdate( struct thread_input *input, const struct message *msg )
++{
++    struct message *prev;
++    struct list *ptr;
++
++    if (!is_hover_pointerupdate( msg )) return 0;
++    for (ptr = list_tail( &input->msg_list ); ptr; ptr = list_prev( &input->msg_list, ptr ))
++    {
++        prev = LIST_ENTRY( ptr, struct message, entry );
++        if (prev->msg >> 31) continue; /* ignore internal messages */
++        if (prev->msg != WM_INPUT && prev->msg != WM_MOUSEMOVE) break;
++    }
++    if (!ptr || !is_hover_pointerupdate( prev )) return 0;
++    if (prev->win != msg->win) return 0;
++    /* same pointer id and the same flags; the pen data in the upper half may change */
++    if ((unsigned int)prev->wparam != (unsigned int)msg->wparam) return 0;
++
++    prev->wparam  = msg->wparam;
++    prev->lparam  = msg->lparam;
++    prev->x       = msg->x;
++    prev->y       = msg->y;
++    prev->time    = msg->time;
++    if (prev->data && msg->data)
++    {
++        struct hardware_msg_data *prev_data = prev->data;
++        struct hardware_msg_data *msg_data = msg->data;
++        prev_data->info = msg_data->info;
++    }
++    list_remove( &prev->entry );
++    list_add_tail( &input->msg_list, &prev->entry );
++    return 1;
++}
++
+ /* try to merge a unique message with the last in the list; return 1 if successful */
+ static int merge_unique_message( struct thread_input *input, unsigned int message, const struct message *msg )
+ {
+@@ -911,6 +958,7 @@
+ {
+     if (msg->msg == WM_MOUSEWHEEL) return merge_mousewheel( input, msg );
+     if (msg->msg == WM_MOUSEMOVE) return merge_mousemove( input, msg );
++    if (msg->msg == WM_POINTERUPDATE) return merge_pointerupdate( input, msg );
+     if (msg->msg == WM_WINE_CLIPCURSOR) return merge_unique_message( input, WM_WINE_CLIPCURSOR, msg );
+     if (msg->msg == WM_WINE_SETCURSOR) return merge_unique_message( input, WM_WINE_SETCURSOR, msg );
+     return 0;
