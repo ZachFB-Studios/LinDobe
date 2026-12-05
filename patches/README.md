@@ -261,36 +261,46 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   (#63). The server also listens on a FIFO, "kill", in its server directory (shared through /tmp); -k writes 'i'
   (like SIGINT) or 'K' (like SIGKILL) there when the pid reads as 0. Acrobat open in one sandbox, "adobewine off
   --force" from another: 34 processes gone in 1 s.
-- 0196 (2026-12-03): win32u/server: hook chains are cached per thread while the queue's hooks_serial (shared memory)
-  is unchanged, and NotifyWinEvent skips events outside the range of the thread's WinEvent hooks (also in the
-  queue's shared memory). Photoshop's WH_CALLWNDPROC(+RET) hooks made every SendMessage cost 3 server round trips:
-  43.75 -> 0.93 us per hooked SendMessage (Windows 10: 5.64 us). Protocol 966 -> 967.
-- 0197 (2026-12-03): win32u/server: GetProp results are cached per thread while the window's props_serial (shared
-  memory) is unchanged; storing the same value again keeps the serial. GetProp 8.38 -> 0.10 us (Windows 10:
-  2.05 us); ~20,000 reads per Photoshop Layer Style open. Protocol 967 -> 968.
-- 0198 (2026-12-03): win32u: swp_owner_popups leaves owned popups that are already in place. Raising an owner of
-  13 popups: 763 -> 79 us (Windows 10: 54 us).
-- 0199 (2026-12-03): winex11: has_owned_popups only scans the top-level list when a managed window has an owner
-  (the driver keeps its managed windows in a list).
-- 0200 (2026-12-03): winex11: sync_window_position finds the visible window above from one window list instead of
-  one GW_HWNDPREV request per hidden window.
-- 0201 (2026-12-03): win32u/server: the raise in set_active_window only happens when a visible window that is
-  neither owned by the active window nor topmost is above it (new request get_window_raise_needed, one round trip).
-  Photoshop re-activates its main window ~800 times per Layer Style open with 13 owned palettes above it.
+- 0196 (2026-12-04, #78, contributed): dwrite: glyphs with unrepresentable origins are skipped, and texture sizes
+  that overflow the bitmap size or signed offset arithmetic are rejected. After Effects 2027 crashed on its display
+  thread scrubbing a nested comp from a layered PSD (a glyph left bound near -536 million). Test:
+  tests/dwrite/glyph-origin.c.
+- 0197 (2026-12-04): wintab32: WTInfo(0) answered from a 500 ms cache; WTPacketsGet on an empty queue no longer
+  blanks the caller's buffer; winex11 prints "Return proper size" once. Photoshop 2027 with WinTab polls
+  WTPacketsGet + WTInfoW(0,0,NULL) in a tight loop while a pen draws (#76). One stroke: 85,654 driver calls -> 15;
+  pressure unchanged.
+- 0199 (2026-12-03, #77, contributed): win32u/server: hook chains are cached per thread while the queue's hooks_serial
+  (shared memory) is unchanged, and NotifyWinEvent skips events outside the range of the thread's WinEvent hooks (also
+  in the queue's shared memory). Photoshop's WH_CALLWNDPROC(+RET) hooks made every SendMessage cost 3 server round
+  trips: 43.75 -> 0.93 us per hooked SendMessage (Windows 10: 5.64 us). Protocol 966 -> 967.
+- 0200 (2026-12-03, #77, contributed): win32u/server: GetProp results are cached per thread while the window's
+  props_serial (shared memory) is unchanged; storing the same value again keeps the serial. GetProp 8.38 -> 0.10 us
+  (Windows 10: 2.05 us); ~20,000 reads per Photoshop Layer Style open. Protocol 967 -> 968.
+- 0201 (2026-12-03, #77, contributed): win32u: swp_owner_popups leaves owned popups that are already in place. Raising
+  an owner of 13 popups: 763 -> 79 us (Windows 10: 54 us).
+- 0202 (2026-12-03, #77, contributed): winex11: has_owned_popups only scans the top-level list when a managed window
+  has an owner (the driver keeps its managed windows in a list).
+- 0203 (2026-12-03, #77, contributed): winex11: sync_window_position finds the visible window above from one window
+  list instead of one GW_HWNDPREV request per hidden window.
+- 0204 (2026-12-03, #77, contributed): win32u/server: the raise in set_active_window only happens when a visible
+  window that is neither owned by the active window nor topmost is above it (new request get_window_raise_needed, one
+  round trip). Photoshop re-activates its main window ~800 times per Layer Style open with 13 owned palettes above it.
   Protocol 968 -> 969.
-- 0202 (2026-12-03): win32u: WM_SETTEXT with the window's current text skips the server and the driver (still
-  TRUE, NAMECHANGE event and caption repaint kept). 3,036 of Photoshop's 3,609 per dialog were unchanged.
-- 0203 (2026-12-03): win32u: creating, destroying, reparenting or style-showing a child only runs
-  update_window_state on its top-level window when the child's tree is layered or has a GL/Vulkan client
-  surface. ~1,000 no-op SetWindowPos per Photoshop Layer Style open.
-- 0204 (2026-12-03): win32u: RedrawWindow of a window this process knows is hidden (it or an ancestor without
-  WS_VISIBLE) is not sent to the server, which ignores it anyway. ~3,000 per Photoshop Layer Style open.
-- 0205 (2026-12-03): winex11: unmanaged windows get _NET_WM_WINDOW_TYPE_UTILITY instead of DIALOG. Hyprland gave
-  keyboard focus to Photoshop's override-redirect drag readout, HUD and tooltip popups typed DIALOG.
-- 0206 (2026-12-03): win32u: click-through layered popups (WS_EX_LAYERED|WS_EX_TRANSPARENT, per-pixel alpha) get a
-  visible rect, and so an X window, cut to the pixels they draw. Photoshop's 256x256 drag readout draws a ~56x24
-  label; compositors that blur behind transparency (Hyprland) showed the rest as frosted grey boxes while dragging
-  or transforming. Gone with the patch; the Win32 window rect is unchanged.
+- 0205 (2026-12-03, #77, contributed): win32u: WM_SETTEXT with the window's current text skips the server and the
+  driver (still TRUE, NAMECHANGE event and caption repaint kept). 3,036 of Photoshop's 3,609 per dialog were
+  unchanged.
+- 0206 (2026-12-03, #77, contributed): win32u: creating, destroying, reparenting or style-showing a child only runs
+  update_window_state on its top-level window when the child's tree is layered or has a GL/Vulkan client surface.
+  ~1,000 no-op SetWindowPos per Photoshop Layer Style open.
+- 0207 (2026-12-03, #77, contributed): win32u: RedrawWindow of a window this process knows is hidden (it or an
+  ancestor without WS_VISIBLE) is not sent to the server, which ignores it anyway. ~3,000 per Photoshop Layer Style
+  open.
+- 0208 (2026-12-03, #77, contributed): winex11: unmanaged windows get _NET_WM_WINDOW_TYPE_UTILITY instead of DIALOG.
+  Hyprland gave keyboard focus to Photoshop's override-redirect drag readout, HUD and tooltip popups typed DIALOG.
+- 0209 (2026-12-03, #77, contributed): win32u: click-through layered popups (WS_EX_LAYERED|WS_EX_TRANSPARENT,
+  per-pixel alpha) get a visible rect, and so an X window, cut to the pixels they draw. Photoshop's 256x256 drag
+  readout draws a ~56x24 label; compositors that blur behind transparency (Hyprland) showed the rest as frosted grey
+  boxes while dragging or transforming. Gone with the patch; the Win32 window rect is unchanged.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

@@ -1,0 +1,207 @@
+dwrite: Validate glyph origins and texture dimensions.
+
+After Effects 2027 can trigger grayscale glyph analysis that returns a
+left bound near -536 million pixels despite a normal baseline. The same
+bound occurs with a non-finite glyph origin in the tested x86-64 build.
+Check the rounded coordinates before converting them to integers and
+skip an unrepresentable glyph in both bounds calculation and rendering.
+
+Finite glyph origins can also be spaced far enough apart that the
+texture area wraps during allocation or row addressing. Validate the
+calculated bounds before reporting them and validate requested bounds
+before checking the caller's buffer. Limit the byte count to INT_MAX
+because bitmap offsets use signed integer arithmetic.
+
+Test: tests/dwrite/glyph-origin.c. A run with a NaN offset renders its
+valid glyph unchanged. A run with finite offsets that require a texture
+larger than the signed offset limit is rejected before allocating or
+copying the bitmap.
+
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <assert.h>
++#include <limits.h>
+ #include <math.h>
+ 
+ #define COBJMACROS
+@@ -5838,35 +5839,54 @@
+     return refcount;
+ }
+ 
+-static void glyphrunanalysis_split_origin(const struct dwrite_glyphrunanalysis *analysis, const D2D_POINT_2F *origin,
++static BOOL glyphrunanalysis_split_origin(const struct dwrite_glyphrunanalysis *analysis, const D2D_POINT_2F *origin,
+         int *x, int *y, int *subpixel_x)
+ {
+-    *y = (int)floorf(origin->y + 0.5f);
+-    switch (analysis->rendering_mode)
+-    {
+-        case DWRITE_RENDERING_MODE1_NATURAL:
+-        case DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC:
+-        case DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED:
+-        {
+-            int q = (int)floorf(origin->x * 4.0f + 0.5f);
+-            *x = q >> 2;
+-            *subpixel_x = (q & 3) * 16;
+-            break;
+-        }
+-        default:
+-            *x = (int)floorf(origin->x + 0.5f);
+-            *subpixel_x = 0;
+-    }
+-}
+-
+-static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *analysis, RECT *bounds)
++    BOOL fractional;
++    double rounded_x, rounded_y;
++
++    fractional = analysis->rendering_mode == DWRITE_RENDERING_MODE1_NATURAL ||
++            analysis->rendering_mode == DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC ||
++            analysis->rendering_mode == DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED;
++    rounded_x = floorf(origin->x * (fractional ? 4.0f : 1.0f) + 0.5f);
++    rounded_y = floorf(origin->y + 0.5f);
++    if (!(rounded_x >= INT_MIN && rounded_x <= INT_MAX && rounded_y >= INT_MIN && rounded_y <= INT_MAX))
++        return FALSE;
++
++    *x = (int)rounded_x;
++    *y = (int)rounded_y;
++    *subpixel_x = 0;
++    if (fractional)
++    {
++        *subpixel_x = (*x & 3) * 16;
++        *x >>= 2;
++    }
++    return TRUE;
++}
++
++static BOOL glyphrunanalysis_get_bitmap_size(const RECT *bounds, DWRITE_TEXTURE_TYPE type, UINT32 *size)
++{
++    INT64 width = (INT64)bounds->right - bounds->left;
++    INT64 height = (INT64)bounds->bottom - bounds->top;
++
++    if (type == DWRITE_TEXTURE_CLEARTYPE_3x1)
++        width *= 3;
++    if (width < 0 || width > INT_MAX || height < 0 || height > INT_MAX || (width && height > INT_MAX / width))
++        return FALSE;
++
++    *size = width * height;
++    return TRUE;
++}
++
++static HRESULT glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *analysis, RECT *bounds)
+ {
+     struct dwrite_glyphbitmap glyph_bitmap;
+-    UINT32 i;
++    RECT run_bounds = {0};
++    UINT32 i, size;
+ 
+     if (analysis->flags & RUNANALYSIS_BOUNDS_READY) {
+         *bounds = analysis->bounds;
+-        return;
++        return S_OK;
+     }
+ 
+     if (analysis->run.isSideways)
+@@ -5884,7 +5904,8 @@
+         int x, y;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+-        glyphrunanalysis_split_origin(analysis, &analysis->origins[i], &x, &y, &glyph_bitmap.subpixel_x);
++        if (!glyphrunanalysis_split_origin(analysis, &analysis->origins[i], &x, &y, &glyph_bitmap.subpixel_x))
++            continue;
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
+@@ -5893,11 +5914,18 @@
+             analysis->max_glyph_bitmap_size = bitmap_size;
+ 
+         OffsetRect(bbox, x, y);
+-        UnionRect(&analysis->bounds, &analysis->bounds, bbox);
+-    }
+-
++        UnionRect(&run_bounds, &run_bounds, bbox);
++    }
++
++    if (!glyphrunanalysis_get_bitmap_size(&run_bounds, analysis->texture_type, &size))
++    {
++        SetRectEmpty(bounds);
++        return E_INVALIDARG;
++    }
++
++    analysis->bounds = *bounds = run_bounds;
+     analysis->flags |= RUNANALYSIS_BOUNDS_READY;
+-    *bounds = analysis->bounds;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI glyphrunanalysis_GetAlphaTextureBounds(IDWriteGlyphRunAnalysis *iface,
+@@ -5918,8 +5946,7 @@
+         return S_OK;
+     }
+ 
+-    glyphrunanalysis_get_texturebounds(analysis, bounds);
+-    return S_OK;
++    return glyphrunanalysis_get_texturebounds(analysis, bounds);
+ }
+ 
+ static inline BYTE *get_pixel_ptr(BYTE *ptr, DWRITE_TEXTURE_TYPE type, const RECT *runbounds, const RECT *bounds)
+@@ -5970,7 +5997,8 @@
+         unsigned int is_1bpp;
+ 
+         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+-        glyphrunanalysis_split_origin(analysis, &analysis->origins[i], &origin_x, &origin_y, &glyph_bitmap.subpixel_x);
++        if (!glyphrunanalysis_split_origin(analysis, &analysis->origins[i], &origin_x, &origin_y, &glyph_bitmap.subpixel_x))
++            continue;
+         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+ 
+         if (IsRectEmpty(bbox))
+@@ -6056,6 +6084,7 @@
+     struct dwrite_glyphrunanalysis *analysis = impl_from_IDWriteGlyphRunAnalysis(iface);
+     UINT32 required;
+     RECT runbounds;
++    HRESULT hr;
+ 
+     TRACE("%p, %d, %s, %p, %u.\n", iface, type, wine_dbgstr_rect(bounds), bitmap, size);
+ 
+@@ -6063,9 +6092,8 @@
+         return E_INVALIDARG;
+ 
+     /* make sure buffer is large enough for requested texture type */
+-    required = (bounds->right - bounds->left) * (bounds->bottom - bounds->top);
+-    if (analysis->texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
+-        required *= 3;
++    if (!glyphrunanalysis_get_bitmap_size(bounds, analysis->texture_type, &required))
++        return E_INVALIDARG;
+ 
+     if (size < required)
+         return E_NOT_SUFFICIENT_BUFFER;
+@@ -6074,8 +6102,9 @@
+     if (analysis->texture_type != type)
+         return DWRITE_E_UNSUPPORTEDOPERATION;
+ 
++    if (FAILED(hr = glyphrunanalysis_get_texturebounds(analysis, &runbounds)))
++        return hr;
+     memset(bitmap, 0, size);
+-    glyphrunanalysis_get_texturebounds(analysis, &runbounds);
+     if (IntersectRect(&runbounds, &runbounds, bounds))
+     {
+         int pixel_size = type == DWRITE_TEXTURE_CLEARTYPE_3x1 ? 3 : 1;
+@@ -6085,13 +6114,8 @@
+         BYTE *src, *dst;
+         int y;
+ 
+-        if (!(analysis->flags & RUNANALYSIS_BITMAP_READY))
+-        {
+-            HRESULT hr;
+-
+-            if (FAILED(hr = glyphrunanalysis_render(analysis)))
+-                return hr;
+-        }
++        if (!(analysis->flags & RUNANALYSIS_BITMAP_READY) && FAILED(hr = glyphrunanalysis_render(analysis)))
++            return hr;
+ 
+         src = get_pixel_ptr(analysis->bitmap, type, &runbounds, &analysis->bounds);
+         dst = get_pixel_ptr(bitmap, type, &runbounds, bounds);
