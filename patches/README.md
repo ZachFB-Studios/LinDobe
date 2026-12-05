@@ -312,7 +312,8 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   the next present or before a thread waits for messages, and a posted internal message
   (WM_WINE_CLIENT_SURFACE_RECOPY) wakes the window's thread. DXVK presents every swapchain from one thread, so After
   Effects' ~40 panels waited for each other: present 11 -> 1 ms (p50), a layout change's panels drawn in
-  1,463 -> 504 ms.
+  1,463 -> 504 ms. A late copy into a window resized since the present shows the frame unscaled and cropped
+  (DXGI_SCALING_NONE) instead of stretched, so a collapsed panel no longer shows its old content squashed.
 - 0211 (2026-12-04): win32u: offscreen swapchains paced for FIFO share one refresh grid; a swapchain may run one
   refresh ahead and only then sleeps, so swapchains no longer wait for each other's vsync sleep.
 - 0212 (2026-12-04): win32u/server: an invalidation covered by one the thread already sent is skipped while
