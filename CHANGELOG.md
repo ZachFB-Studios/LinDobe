@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.8 - 2026-12-05
+
+- **After Effects panels appear together when the layout changes.** After Effects draws each panel through its own Direct3D swap chain, and all of them are presented from one thread. Under Wine's X11 driver every panel's present waited for its window copy and its vsync sleep, so each panel waited for the one before: opening a panel, collapsing a stack or switching workspaces showed the panels one after another, top to bottom. Those copies are now scheduled instead of waited for, and the panels share one refresh clock. On the contributor's machine (Hyprland) a layout change's panels finished drawing about 3 times sooner (1.5 s to 0.5 s); on our KDE test laptop workspace switches settled about 8% sooner. Repeated redraw requests and unchanged cursor changes no longer go to the Wine server (in After Effects about 4 times and over 100 times fewer). Patches 0211-0214, contributed in #84, thank you.
+
+- **After Effects: one bad glyph position no longer blanks a whole line of text.** The 0.6.6 crash fix skipped glyphs with impossible positions, but a position just inside the valid range could still overflow once the glyph's size was added, and then the whole text run was refused. Such glyphs are now skipped on their own. Patch 0210, contributed in #85, thank you.
+
 ## 0.6.7 - 2026-12-05
 
 - **Photoshop no longer freezes for seconds between pen strokes.** While a pen hovers over the canvas, it reports every movement, hundreds of times a second. Under Wine each report became two messages for Photoshop, and they were never merged the way plain mouse moves are. Photoshop fell behind, and the next stroke drew nothing until it had caught up: the faster the tablet and the longer the hover, the longer the freeze (#76, XP-Pen with OpenTabletDriver). Hover movements are now merged as on Windows; every point of a stroke still arrives. Tested with an emulated OpenTabletDriver tablet: after 4 seconds of hovering at 1000 reports a second Photoshop needed 10 more seconds to catch up, now none, with both WinTab and Windows Ink. Patch 0198.
