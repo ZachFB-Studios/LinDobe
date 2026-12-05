@@ -6,7 +6,7 @@ is already set (99% in After Effects). The server only stores the handle and doe
 change, so read the thread input's current cursor from shared memory and skip the request when it is the same
 valid cursor (the previous cursor returned is that cursor).
 
-Checked: After Effects UI thread set_cursor 3,175 -> 24 per minute (same runs as 0210); no wrong cursors seen.
+Checked: After Effects UI thread set_cursor 3,175 -> 24 per minute (same runs as 0211); no wrong cursors seen.
 ---
 diff --git a/dlls/win32u/cursoricon.c b/dlls/win32u/cursoricon.c
 index 1dfcb6e2..cfada66b 100644

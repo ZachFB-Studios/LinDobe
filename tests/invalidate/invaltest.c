@@ -1,4 +1,4 @@
-/* 0212 check: update regions after repeated invalidations must be the same as without the patch (and Windows).
+/* 0213 check: update regions after repeated invalidations must be the same as without the patch (and Windows).
  * Every scenario invalidates the same rectangles more than once (the repeats are what the patch skips), then
  * changes something that shrinks/moves/reshapes regions, invalidates again and prints the result.
  * Build: x86_64-w64-mingw32-gcc -O2 -o invaltest.exe invaltest.c -lgdi32 -luser32 */
@@ -97,7 +97,7 @@ int main(void)
     SetWindowRgn(child2, CreateRectRgn(0, 0, 50, 50), TRUE); ValidateRect(child2, NULL);
     inval(child2, 0, 0, 100, 100, RDW_INVALIDATE, 2); dump("8 window region", child2);
 
-    /* 9. SetCursor (0213): previous cursor returned for repeats */
+    /* 9. SetCursor (0214): previous cursor returned for repeats */
     HCURSOR a = LoadCursorA(NULL, (LPCSTR)IDC_ARROW), b = LoadCursorA(NULL, (LPCSTR)IDC_IBEAM);
     SetCursor(a); HCURSOR p1 = SetCursor(a), p2 = SetCursor(b), p3 = SetCursor(b), p4 = SetCursor(a);
     printf("9 SetCursor prev: same=%d %s %s %s %s, GetCursor==arrow %d\n", p1 == a, p1 == a ? "a" : "?", p2 == a ? "a" : "?",

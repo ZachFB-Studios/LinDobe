@@ -11,7 +11,7 @@ ERASE/FRAME/ALLCHILDREN/NOCHILDREN, one rectangle or the whole window) with the 
 an earlier one (same window and flags, rectangle inside, or the earlier one was the whole window) while the
 serial is unchanged. Validation and internal paint are never skipped. Protocol 969 -> 970.
 
-Checked: After Effects UI thread redraw_window 8,911 -> 2,071 per minute (same runs as 0210); no missing repaints
+Checked: After Effects UI thread redraw_window 8,911 -> 2,071 per minute (same runs as 0211); no missing repaints
 seen in the sessions.
 ---
 diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c

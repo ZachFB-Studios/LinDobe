@@ -8,7 +8,7 @@ monotonic grid, each swapchain shows at most one new frame per interval, may run
 image), and only a swapchain that is further ahead sleeps, until its interval starts. Swapchains never wait for
 each other, and a single swapchain presenting continuously is still held to the refresh rate.
 
-Checked: After Effects panel redraws (same runs as 0210): the 16-22 ms sleeps between panel presents are gone.
+Checked: After Effects panel redraws (same runs as 0211): the 16-22 ms sleeps between panel presents are gone.
 ---
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
 index fb4c5b4f..846f9289 100644
