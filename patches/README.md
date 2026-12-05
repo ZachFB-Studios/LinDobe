@@ -307,6 +307,10 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   per-pixel alpha) get a visible rect, and so an X window, cut to the pixels they draw. Photoshop's 256x256 drag
   readout draws a ~56x24 label; compositors that blur behind transparency (Hyprland) showed the rest as frosted grey
   boxes while dragging or transforming. Gone with the patch; the Win32 window rect is unchanged.
+- 0210 (2026-12-05, #85, contributed): dwrite: glyph bounds are moved to the glyph origin in 64-bit arithmetic, and a
+  glyph whose moved box does not fit a RECT is skipped, both when measuring and when drawing the run. A glyph origin
+  near INT_MIN still fit an int after 0196, but adding it to a box edge wrapped, and the whole run was refused with
+  E_INVALIDARG. Test: tests/dwrite/glyph-origin.c.
 - 0211 (2026-12-04, #84, contributed): win32u: late copies of offscreen (child window) Vulkan surfaces to their
   top-level window are scheduled instead of waited for inside vkQueuePresentKHR (present wait, vkQueueWaitIdle +
   usleep); they run on the next present or before a thread waits for messages, and a posted internal message
