@@ -25,7 +25,7 @@ optdepends=(
   'python-pillow: application icons for the desktop menu entries'
 )
 source=("${url}/releases/download/v${pkgver}/adobewine-${pkgver}-x86_64.tar.zst")
-sha256sums=('050b55c3b0e2ff75e88a5ae03692422f27f0186feb0a691fdc776299c5662053')
+sha256sums=('2d5b61264ca6a04590f5ce862be836f5c055e51712dd4c2754b52efcbe27835c')
 
 package() {
   cp -a "$srcdir/opt" "$pkgdir/"
