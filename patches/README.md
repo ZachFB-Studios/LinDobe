@@ -341,6 +341,9 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   wl_data_device (v3) for drag and drop; text/uri-list becomes CF_HDROP (file:// URIs to DOS paths), else UTF-8
   text becomes CF_UNICODETEXT, through win32u's WINE_DRAG_DROP_* calls like XDND. Files dragged from Dolphin into
   Photoshop did nothing on the Wayland driver.
+- 0219 (2026-12-05, contributed): winewayland: a captionless tool / no-activate popup stays unmanaged when the
+  app activates it, so it is a subsurface at the app's position instead of an xdg_toplevel the compositor places
+  (After Effects' resolution dropdown opened centred on the monitor).
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
