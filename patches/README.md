@@ -371,6 +371,9 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   floating panels (OWL.Dock, layered) were stuck to the main window and drawn away from their position. Drop
   shadows and drag images (no children), unowned popups (After Effects' edit fields) and tool-window menus stay
   subsurfaces.
+- 0229 (2026-12-07, contributed): winewayland: the first SetWindowPos move of a managed toplevel during a left-button press on it
+  starts xdg_toplevel_move with that press (apps that drag their own window never send SC_MOVE); the app gets a
+  left-button-up once the pointer is back. Photoshop's floating panels jumped instead of following the pointer.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
