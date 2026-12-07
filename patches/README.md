@@ -344,39 +344,42 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0219 (2026-12-05, #88, contributed): winewayland: a captionless tool / no-activate popup stays unmanaged when the
   app activates it, so it is a subsurface at the app's position instead of an xdg_toplevel the compositor places
   (After Effects' resolution dropdown opened centred on the monitor).
-- 0220 (2026-12-07, contributed): win32u: font linking's child fonts reuse their face's font file info (kept after the first
+- 0220 (2026-12-07, #92, contributed): win32u: font linking's child fonts reuse their face's font file info (kept after the first
   successful query; failures not cached) instead of a path lookup + stat + xattr reads each: 30-60k file queries
   per Adobe launch, 31-39% of the launch on a FUSE file system.
-- 0221 (2026-12-07, contributed): ntdll/server: a DLL with a TLS directory gets the live threads' TEBs in one get_thread_tebs
+- 0221 (2026-12-07, #92, contributed): ntdll/server: a DLL with a TLS directory gets the live threads' TEBs in one get_thread_tebs
   request instead of three round trips per thread under the loader lock (64-bit; the old walk stays as fallback).
   TLS walk requests 400 -> 14 for 64 threads. Protocol 970 -> 971.
-- 0222 (2026-12-07, contributed): win32u/server: a has_win_region flag in the window's shared memory; SetWindowPos skips the
+- 0222 (2026-12-07, #92, contributed): win32u/server: a has_win_region flag in the window's shared memory; SetWindowPos skips the
   window shape request while no SetWindowRgn shape is set. get_window_region -71 to -85% in Adobe apps.
   Protocol 971 -> 972.
-- 0223 (2026-12-07, contributed): ntdll: files seen without reparse / DOS-attribute xattrs are remembered by device, inode and ctime
+- 0223 (2026-12-07, #92, contributed): ntdll: files seen without reparse / DOS-attribute xattrs are remembered by device, inode and ctime
   (ctime over 1 s old), so get_file_info skips two xattr reads per stat.
-- 0224 (2026-12-07, contributed): ntdll: directory listings are reused for case-insensitive misses while the directory's dev/ino/mtime
+- 0224 (2026-12-07, #92, contributed): ntdll: directory listings are reused for case-insensitive misses while the directory's dev/ino/mtime
   match, this process changed nothing in it, the listing is under 3 s old and the directory was unmodified for 3 s
   before the read; a hit is checked with fstatat. Known limit: a file another process creates in a long-unchanged
   directory whose mtime doesn't change (mergerfs with several branches) can stay invisible for up to 3 s.
-- 0225 (2026-12-07, contributed): win32u: Vulkan surface capabilities from the host driver are reused per surface and physical device
+- 0225 (2026-12-07, #92, contributed): win32u: Vulkan surface capabilities from the host driver are reused per surface and physical device
   while the client rect is unchanged and the answer is under 1 s old (one X round trip per DXVK present before).
-- 0226 (2026-12-07, contributed): win32u: VK_ERROR_OUT_OF_DATE_KHR is returned before an old-size swapchain image is acquired after a
+- 0226 (2026-12-07, #92, contributed): win32u: VK_ERROR_OUT_OF_DATE_KHR is returned before an old-size swapchain image is acquired after a
   resize, so no stretched frame is presented (After Effects: 13 -> 0 stretched resize frames in 3.5 min). Once per
   swapchain, only for swapchains created at the window's size.
-- 0227 (2026-12-07, contributed): kernelbase: EnumProcessModulesEx and co. on a real handle to the calling process read the loader
+- 0227 (2026-12-07, #92, contributed): kernelbase: EnumProcessModulesEx and co. on a real handle to the calling process read the loader
   list directly instead of one read_process_memory per read (After Effects: 48.6k in 3.5 min -> ~0).
-- 0228 (2026-12-07, contributed): winewayland: a no-activate popup without caption that is owned by a window, holds child windows and
+- 0228 (2026-12-07, #92, contributed): winewayland: a no-activate popup without caption that is owned by a window, holds child windows and
   is neither a tool window nor topmost is a toplevel again (0219 made it a subsurface). Photoshop's and Illustrator's
   floating panels (OWL.Dock, layered) were stuck to the main window and drawn away from their position. Drop
   shadows and drag images (no children), unowned popups (After Effects' edit fields) and tool-window menus stay
   subsurfaces.
-- 0229 (2026-12-07, contributed): winewayland: the first SetWindowPos move of a managed toplevel during a left-button press on it
+- 0229 (2026-12-07, #92, contributed): winewayland: the first SetWindowPos move of a managed toplevel during a left-button press on it
   starts xdg_toplevel_move with that press (apps that drag their own window never send SC_MOVE); the app gets a
   left-button-up once the pointer is back. Photoshop's floating panels jumped instead of following the pointer.
-- 0230 (2026-12-07, contributed): winewayland: a client surface is restacked only for its own changes (new or
+- 0230 (2026-12-07, #92, contributed): winewayland: a client surface is restacked only for its own changes (new or
   unhidden subsurface, its rect moved), not whenever another child window moved (overlays are rebuilt at the next
   present or flush). Each restack walked the whole window tree: Photoshop's first text layer selection took 8.8 s.
+- 0231 (2026-12-07, #92): winewayland: an owned toplevel gets the nearest toplevel up its owner chain as xdg parent,
+  not only its direct owner. Photoshop's floating panel (a toplevel since 0228) is owned by its drop shadow, which
+  stays a subsurface; with no parent KWin stacked the panel under the main window once that was clicked.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

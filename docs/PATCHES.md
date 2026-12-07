@@ -177,16 +177,17 @@ to WineHQ; help with that is very welcome.
 | 0217 | winewayland | Native Wayland driver: the Win32 window rect is kept inside its monitor, so clicks aren't clamped onto one column. Contributed (#88) |
 | 0218 | winewayland | Native Wayland driver: drag and drop from Wayland apps. Files dropped from a file manager arrive as CF_HDROP, text as CF_UNICODETEXT (own wl_data_device when the clipboard uses wlr-data-control). Contributed (#88) |
 | 0219 | winewayland | Native Wayland driver: menus and flyouts drawn by the app stay attached to their window when activated, so they open where the app puts them (After Effects dropdowns were centred on the monitor). Contributed (#88) |
-| 0220 | win32u | Child fonts reuse their face's font file info instead of a path lookup + stat + xattr reads each (30-60k per Adobe launch). Contributed |
-| 0221 | ntdll, server | Loading a DLL with TLS gets all thread TEBs in one request instead of three per thread. Protocol 970 -> 971. Contributed |
-| 0222 | win32u, server | SetWindowPos skips the window shape request when no shape is set. Protocol 971 -> 972. Contributed |
-| 0223 | ntdll | Files without reparse / DOS-attribute xattrs are remembered, so their xattrs aren't read on every stat. Contributed |
-| 0224 | ntdll | Directory listings are cached for case-insensitive lookups (validated by dev/ino/mtime, under 3 s old). Contributed |
-| 0225 | win32u | Vulkan surface capabilities are cached while the window size is unchanged (under 1 s old). Contributed |
-| 0226 | win32u | Out-of-date is returned before an old-size swapchain image is acquired: no stretched frame after a resize. Contributed |
-| 0227 | kernelbase | Module enumeration on a handle to the calling process reads the loader list directly. Contributed |
-| 0228 | winewayland | Native Wayland driver: floating panels (Photoshop, Illustrator) are windows of their own instead of stuck to the main window. Contributed |
-| 0229 | winewayland | Native Wayland driver: a window the app drags itself (a floating panel by its tab bar) is moved by the compositor. Contributed |
-| 0230 | winewayland | Native Wayland driver: no window-tree walk per child window move; Photoshop's 9 s stall on the first text layer selection is gone. Contributed |
+| 0220 | win32u | Child fonts reuse their face's font file info instead of a path lookup + stat + xattr reads each (30-60k per Adobe launch). Contributed (#92) |
+| 0221 | ntdll, server | Loading a DLL with TLS gets all thread TEBs in one request instead of three per thread. Protocol 970 -> 971. Contributed (#92) |
+| 0222 | win32u, server | SetWindowPos skips the window shape request when no shape is set. Protocol 971 -> 972. Contributed (#92) |
+| 0223 | ntdll | Files without reparse / DOS-attribute xattrs are remembered, so their xattrs aren't read on every stat. Contributed (#92) |
+| 0224 | ntdll | Directory listings are cached for case-insensitive lookups (validated by dev/ino/mtime, under 3 s old). Contributed (#92) |
+| 0225 | win32u | Vulkan surface capabilities are cached while the window size is unchanged (under 1 s old). Contributed (#92) |
+| 0226 | win32u | Out-of-date is returned before an old-size swapchain image is acquired: no stretched frame after a resize. Contributed (#92) |
+| 0227 | kernelbase | Module enumeration on a handle to the calling process reads the loader list directly. Contributed (#92) |
+| 0228 | winewayland | Native Wayland driver: floating panels (Photoshop, Illustrator) are windows of their own instead of stuck to the main window. Contributed (#92) |
+| 0229 | winewayland | Native Wayland driver: a window the app drags itself (a floating panel by its tab bar) is moved by the compositor. Contributed (#92) |
+| 0230 | winewayland | Native Wayland driver: no window-tree walk per child window move; Photoshop's 9 s stall on the first text layer selection is gone. Contributed (#92) |
+| 0231 | winewayland | Native Wayland driver: a floating panel's parent is its nearest owner that is a window of its own, so KWin keeps it above the main window (Photoshop's panel is owned by its drop shadow). Follow-up to 0228 (#92) |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
