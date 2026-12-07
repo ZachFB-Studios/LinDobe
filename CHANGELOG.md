@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.9 - 2026-12-07
+
+- **Experimental: Adobe apps on Wine's own Wayland driver.** By default LinDobe runs Wine through XWayland, and that does not change. Wine's native Wayland driver can now be turned on, and Photoshop, Illustrator, After Effects and Acrobat work there: panels, menus, dialogs and their text fields, the Open dialog, and drag and drop from a file manager. Before, After Effects' panels were black, Photoshop's main window could stay blank and its New Document dialog never appeared, and clicks could land in the wrong place. Tested on Hyprland by the contributor and on KDE Plasma 6 by us. Known limits: pen tablets don't draw (the Wayland driver has no tablet input, and WinTab needs X11), Illustrator's AI Assistant panel stays empty, Acrobat's first-run tour bubble is invisible (Esc closes it), and a floating Photoshop panel can't be dragged by its title bar. How to turn it on: [COMPATIBILITY.md](docs/COMPATIBILITY.md). Patches 0215-0219, contributed in #88, thank you.
+
 ## 0.6.8 - 2026-12-05
 
 - **After Effects panels appear together when the layout changes.** After Effects draws each panel through its own Direct3D swap chain, and all of them are presented from one thread. Under Wine's X11 driver every panel's present waited for its window copy and its vsync sleep, so each panel waited for the one before: opening a panel, collapsing a stack or switching workspaces showed the panels one after another, top to bottom. Those copies are now scheduled instead of waited for, and the panels share one refresh clock. On the contributor's machine (Hyprland) a layout change's panels finished drawing about 3 times sooner (1.5 s to 0.5 s); on our KDE test laptop workspace switches settled about 8% sooner. Repeated redraw requests and unchanged cursor changes no longer go to the Wine server (in After Effects about 4 times and over 100 times fewer). Patches 0211-0214, contributed in #84, thank you.
