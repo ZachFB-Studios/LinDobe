@@ -1,0 +1,83 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Return VK_ERROR_OUT_OF_DATE_KHR before acquiring an image of a stale size.
+
+After a window resize Wine handed out an old-size swapchain image with VK_SUBOPTIMAL_KHR: the app rendered and
+presented a stretched frame, then recreated the swapchain and rendered again. After Effects draws each panel through
+its own swapchain, so panel changes showed as a waterfall of stretched, half-updated panels (77 recreates in one
+run). Now VK_ERROR_OUT_OF_DATE_KHR is returned before acquiring: no image is handed out, nothing is presented, and
+DXVK/vkd3d recreate at once and render at the new size. Only for swapchains created at the window's size, at most
+once per swapchain, never for an empty client rect.
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index e0990b49..dd3932ec 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -173,6 +173,8 @@ struct swapchain
+     BOOL paced;
+     VkPresentModeKHR app_mode;
+     uint64_t pace_index; /* refresh interval of the last paced present (shared pacing grid) */
++    BOOL tracks_window;  /* created at the window's client size (NEUTRON acquire size check) */
++    BOOL ood_sent;       /* already answered VK_ERROR_OUT_OF_DATE_KHR once */
+ };
+ 
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+@@ -2181,6 +2183,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     if (!surface->client->offscreen && NtUserGetAncestor( surface->hwnd, GA_PARENT ) != NtUserGetDesktopWindow())
+         swapchain->obj.present_wait_cap = CHILD_PRESENT_WAIT_CAP_NS;
+     swapchain->extents = create_info->imageExtent;
++    {
++        RECT rect;
++        swapchain->tracks_window = get_surface_rect( surface->hwnd, &rect, get_dpi_for_window( surface->hwnd ) ) &&
++                                   extents_equals( &swapchain->extents, &rect );
++    }
+     /* An offscreen client window keeps the size of the swapchain images until the swapchain
+      * is recreated; the copy to the toplevel stretches it to the window, as DXGI does. Without
+      * this, resizing the window makes the host present fail with VK_ERROR_OUT_OF_DATE_KHR, and
+@@ -2218,6 +2225,29 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
+     free( swapchain );
+ }
+ 
++/* NEUTRON acquire size check: when the window was resized since the swapchain was created, Wine used to hand out
++ * an image of the old size and only return VK_SUBOPTIMAL_KHR. The app then rendered a whole frame at the old size,
++ * presented it (shown stretched), and only recreated the swapchain afterwards: one stretched frame and a second
++ * render per resize. After Effects draws every panel through its own swapchain, so a panel change showed as a
++ * waterfall of stretched and half-updated panels. Answer VK_ERROR_OUT_OF_DATE_KHR *before* acquiring instead: no
++ * image is handed out, nothing is presented, and DXVK/vkd3d recreate the swapchain at once and render the frame at
++ * the new size. Guards: only swapchains created at the window's size at that time (apps that follow the window;
++ * fixed-size swapchains keep the old behaviour), at most once per swapchain (no recreate loop), never for an empty
++ * client rect. */
++static BOOL acquire_size_stale( struct swapchain *swapchain )
++{
++    struct surface *surface = swapchain->surface;
++    RECT client_rect;
++
++    if (!swapchain->tracks_window || swapchain->ood_sent) return FALSE;
++    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) )) return FALSE;
++    if (IsRectEmpty( &client_rect ) || extents_equals( &swapchain->extents, &client_rect )) return FALSE;
++    swapchain->ood_sent = TRUE;
++    WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_ERROR_OUT_OF_DATE_KHR before acquire\n",
++          swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
++    return TRUE;
++}
++
+ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
+                                                uint32_t *image_index )
+ {
+@@ -2230,6 +2260,8 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+     RECT client_rect;
+     VkResult res;
+ 
++    if (acquire_size_stale( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
++
+     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+     acquire_info_host.fence = fence ? fence->host.fence : 0;
+@@ -2257,6 +2289,8 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     RECT client_rect;
+     VkResult res;
+ 
++    if (acquire_size_stale( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
++
+     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
+                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
+                                               image_index );
