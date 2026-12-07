@@ -187,5 +187,6 @@ to WineHQ; help with that is very welcome.
 | 0227 | kernelbase | Module enumeration on a handle to the calling process reads the loader list directly. Contributed |
 | 0228 | winewayland | Native Wayland driver: floating panels (Photoshop, Illustrator) are windows of their own instead of stuck to the main window. Contributed |
 | 0229 | winewayland | Native Wayland driver: a window the app drags itself (a floating panel by its tab bar) is moved by the compositor. Contributed |
+| 0230 | winewayland | Native Wayland driver: no window-tree walk per child window move; Photoshop's 9 s stall on the first text layer selection is gone. Contributed |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
