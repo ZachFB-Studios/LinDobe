@@ -1,0 +1,162 @@
+From: ZachFB-Studios
+Subject: [PATCH] ntdll: Remember files that have no reparse or DOS-attribute xattrs.
+
+get_file_info read the reparse and DOS-attribute xattrs after every stat: two extra round trips per file on FUSE
+(mergerfs), and almost no file has either. Files seen without them are remembered by device, inode and ctime.
+Setting or removing an xattr changes ctime, so an entry stops matching as soon as the file changes; only files whose
+ctime is over a second old are remembered, so a coarse timestamp can't hide a later change.
+
+Checked: attributes set later through Wine and from outside (setfattr) are seen at once.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 8b87cc84..ea1f6abc 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -465,6 +465,78 @@ static int xattr_get( const char *path, const char *name, void *value, size_t si
+ }
+ 
+ 
++/* NEUTRON no-xattr cache: get_file_info reads two extended attributes (reparse tag, DOS attributes) after every
++ * stat; on FUSE file systems (mergerfs) each is a round trip to the FUSE daemon, and almost no file has either.
++ * Remember files that had neither, keyed by device, inode and change time: setting or removing an xattr updates
++ * st_ctime, so a remembered entry stops matching as soon as the file's xattrs (or anything else) change. Only files
++ * whose ctime is over a second old are remembered, so a coarse kernel timestamp can't give a later change the same
++ * ctime. */
++#if defined(__linux__) && defined(HAVE_STRUCT_STAT_ST_CTIM)
++struct noxattr_entry
++{
++    dev_t  dev;
++    ino_t  ino;
++    time_t sec;
++    long   nsec;
++};
++#define NOXATTR_CACHE_SIZE 8192
++static struct noxattr_entry noxattr_cache[NOXATTR_CACHE_SIZE];
++static pthread_mutex_t noxattr_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static struct noxattr_entry *noxattr_slot( const struct stat *st )
++{
++    UINT64 h = ((UINT64)st->st_dev * 0x9e3779b97f4a7c15ull) ^ ((UINT64)st->st_ino * 0xc2b2ae3d27d4eb4full);
++    return &noxattr_cache[(h >> 32) % NOXATTR_CACHE_SIZE];
++}
++
++static BOOL noxattr_known( const struct stat *st )
++{
++    struct noxattr_entry *e;
++    BOOL ret;
++
++    if (!st->st_ino) return FALSE;
++    pthread_mutex_lock( &noxattr_mutex );
++    e = noxattr_slot( st );
++    ret = e->ino == st->st_ino && e->dev == st->st_dev &&
++          e->sec == st->st_ctim.tv_sec && e->nsec == st->st_ctim.tv_nsec;
++    pthread_mutex_unlock( &noxattr_mutex );
++    return ret;
++}
++
++static void noxattr_remember( const struct stat *st )
++{
++    struct noxattr_entry *e;
++    struct timespec now;
++
++    if (!st->st_ino) return;
++    if (clock_gettime( CLOCK_REALTIME, &now ) || st->st_ctim.tv_sec >= now.tv_sec - 1) return;
++    pthread_mutex_lock( &noxattr_mutex );
++    e = noxattr_slot( st );
++    e->dev = st->st_dev;
++    e->ino = st->st_ino;
++    e->sec = st->st_ctim.tv_sec;
++    e->nsec = st->st_ctim.tv_nsec;
++    pthread_mutex_unlock( &noxattr_mutex );
++}
++
++static BOOL xattr_absent_errno( int err )
++{
++    if (err == ENOTSUP) return TRUE;
++#ifdef ENODATA
++    if (err == ENODATA) return TRUE;
++#endif
++#ifdef ENOATTR
++    if (err == ENOATTR) return TRUE;
++#endif
++    return FALSE;
++}
++#else
++static BOOL noxattr_known( const struct stat *st ) { return FALSE; }
++static void noxattr_remember( const struct stat *st ) { }
++static BOOL xattr_absent_errno( int err ) { return FALSE; }
++#endif
++
++
+ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
+ {
+ #ifdef __APPLE__
+@@ -1380,6 +1452,7 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+     char attr_data[65];
+     int attr_len, ret;
++    BOOL reparse_absent;
+ 
+     *attr = 0;
+     ret = fstat( fd, st );
+@@ -1396,7 +1469,10 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+         }
+     }
+ 
++    if (noxattr_known( st )) return ret;
++
+     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
++    reparse_absent = attr_len == -1 && xattr_absent_errno( errno );
+     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
+     {
+         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+@@ -1404,6 +1480,12 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+     }
+ 
+     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
++    if (attr_len == -1 && reparse_absent && xattr_absent_errno( errno ))
++    {
++        int err = errno;
++        noxattr_remember( st );
++        errno = err;
++    }
+     if (attr_len != -1)
+         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
+     else
+@@ -1479,6 +1561,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+     char *parent_path;
+     char attr_data[65];
+     int attr_len, ret;
++    BOOL reparse_absent;
+ 
+     *attr = 0;
+     ret = lstat( path, st );
+@@ -1513,7 +1596,15 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+     }
+     *attr |= get_file_attributes( st );
+ 
++    if (noxattr_known( st ))
++    {
++        /* same as both attributes missing below */
++        if (is_hidden_file( path )) *attr |= FILE_ATTRIBUTE_HIDDEN;
++        return ret;
++    }
++
+     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
++    reparse_absent = attr_len == -1 && xattr_absent_errno( errno );
+     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
+     {
+         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+@@ -1521,6 +1612,12 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+     }
+ 
+     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
++    if (attr_len == -1 && reparse_absent && xattr_absent_errno( errno ))
++    {
++        int err = errno;
++        noxattr_remember( st );
++        errno = err;
++    }
+     if (attr_len != -1)
+         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
+     else

@@ -353,6 +353,8 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0222 (2026-12-07, contributed): win32u/server: a has_win_region flag in the window's shared memory; SetWindowPos skips the
   window shape request while no SetWindowRgn shape is set. get_window_region -71 to -85% in Adobe apps.
   Protocol 971 -> 972.
+- 0223 (2026-12-07, contributed): ntdll: files seen without reparse / DOS-attribute xattrs are remembered by device, inode and ctime
+  (ctime over 1 s old), so get_file_info skips two xattr reads per stat.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
