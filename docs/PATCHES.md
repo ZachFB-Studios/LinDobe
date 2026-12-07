@@ -177,5 +177,6 @@ to WineHQ; help with that is very welcome.
 | 0217 | winewayland | Native Wayland driver: the Win32 window rect is kept inside its monitor, so clicks aren't clamped onto one column. Contributed (#88) |
 | 0218 | winewayland | Native Wayland driver: drag and drop from Wayland apps. Files dropped from a file manager arrive as CF_HDROP, text as CF_UNICODETEXT (own wl_data_device when the clipboard uses wlr-data-control). Contributed (#88) |
 | 0219 | winewayland | Native Wayland driver: menus and flyouts drawn by the app stay attached to their window when activated, so they open where the app puts them (After Effects dropdowns were centred on the monitor). Contributed (#88) |
+| 0220 | win32u | Child fonts reuse their face's font file info instead of a path lookup + stat + xattr reads each (30-60k per Adobe launch). Contributed |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

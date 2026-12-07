@@ -1,0 +1,106 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Keep the font file info in the face.
+
+Font linking builds 10-15 child fonts for every new gdi_font, and each child queried its face's font file
+(NtQueryFullAttributesFile: path lookup + stat + xattr reads). Adobe apps create thousands of fonts: 30-60k file
+queries per launch, 31-39% of the launch on a FUSE file system. The first successful answer is now kept in the face
+and reused; failures are not cached, so a missing file behaves as before. The file is still opened when the font is
+loaded, so a file removed later still fails there.
+---
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+index dfab21a7..b6377696 100644
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -81,6 +81,8 @@ struct gdi_font_face
+     WCHAR        *file;
+     void         *data_ptr;
+     SIZE_T        data_size;
++    BOOL          file_info_valid;       /* file_info holds a successful query of file */
++    FILE_NETWORK_OPEN_INFORMATION file_info;
+     UINT          face_index;
+     FONTSIGNATURE fs;
+     UINT          ntmFlags;
+@@ -2455,7 +2457,32 @@ static void free_font_handle( DWORD handle )
+     }
+ }
+ 
+-static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_T data_size )
++static BOOL query_font_file_info( const WCHAR *file, FILE_NETWORK_OPEN_INFORMATION *info )
++{
++    UNICODE_STRING nt_name;
++    OBJECT_ATTRIBUTES attr;
++
++    nt_name.Buffer = (WCHAR *)file;
++    nt_name.Length = nt_name.MaximumLength = lstrlenW( file ) * sizeof(WCHAR);
++
++    attr.Length = sizeof(attr);
++    attr.RootDirectory = 0;
++    attr.Attributes = OBJ_CASE_INSENSITIVE;
++    attr.ObjectName = &nt_name;
++    attr.SecurityDescriptor = NULL;
++    attr.SecurityQualityOfService = NULL;
++
++    return !NtQueryFullAttributesFile( &attr, info );
++}
++
++/* Every gdi_font made from a face used to query the face's file (NtQueryFullAttributesFile) for its write time and
++ * size. Font linking makes 10-15 child fonts per new font (system links, Microsoft Sans Serif, Tahoma), so apps that
++ * create many fonts (Adobe: 30-60k queries per launch) paid a full path lookup + stat + xattr reads each time; on a
++ * FUSE file system that was 30-40% of the launch. The first successful answer is now kept in the face and reused.
++ * A failed query is not cached, so a missing file behaves as before (and is retried). The file is still opened when
++ * the font is loaded, so a file removed later still fails there. */
++static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_T data_size,
++                                        const FILE_NETWORK_OPEN_INFORMATION *known_info )
+ {
+     UINT len = file ? lstrlenW(file) : 0;
+     struct gdi_font *font = calloc( 1, offsetof( struct gdi_font, file[len + 1] ));
+@@ -2469,20 +2496,9 @@ static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_
+     if (file)
+     {
+         FILE_NETWORK_OPEN_INFORMATION info;
+-        UNICODE_STRING nt_name;
+-        OBJECT_ATTRIBUTES attr;
+ 
+-        nt_name.Buffer = (WCHAR *)file;
+-        nt_name.Length = nt_name.MaximumLength = len * sizeof(WCHAR);
+-
+-        attr.Length = sizeof(attr);
+-        attr.RootDirectory = 0;
+-        attr.Attributes = OBJ_CASE_INSENSITIVE;
+-        attr.ObjectName = &nt_name;
+-        attr.SecurityDescriptor = NULL;
+-        attr.SecurityQualityOfService = NULL;
+-
+-        if (!NtQueryFullAttributesFile( &attr, &info ))
++        if (known_info) info = *known_info;
++        if (known_info || query_font_file_info( file, &info ))
+         {
+             font->writetime.dwLowDateTime  = info.LastWriteTime.LowPart;
+             font->writetime.dwHighDateTime = info.LastWriteTime.HighPart;
+@@ -2532,8 +2548,16 @@ static struct gdi_font *create_gdi_font( const struct gdi_font_face *face, const
+                                          const LOGFONTW *lf )
+ {
+     struct gdi_font *font;
++    const FILE_NETWORK_OPEN_INFORMATION *known_info = NULL;
+ 
+-    if (!(font = alloc_gdi_font( face->file, face->data_ptr, face->data_size ))) return NULL;
++    if (face->file)
++    {
++        /* callers hold font_lock, which also guards the face */
++        if (!face->file_info_valid && query_font_file_info( face->file, &((struct gdi_font_face *)face)->file_info ))
++            ((struct gdi_font_face *)face)->file_info_valid = TRUE;
++        if (face->file_info_valid) known_info = &face->file_info;
++    }
++    if (!(font = alloc_gdi_font( face->file, face->data_ptr, face->data_size, known_info ))) return NULL;
+     font->fs = face->fs;
+     font->lf = *lf;
+     font->fake_italic = (lf->lfItalic && !(face->ntmFlags & NTM_ITALIC));
+@@ -6340,7 +6364,7 @@ ULONG WINAPI NtGdiMakeFontDir( DWORD embed, BYTE *buffer, UINT size, const WCHAR
+     if (wcslen( path ) != len / sizeof(WCHAR) - 1) return 0;
+ 
+     pthread_mutex_lock( &font_lock );
+-    if (!(font = alloc_gdi_font( path, NULL, 0 ))) goto done;
++    if (!(font = alloc_gdi_font( path, NULL, 0, NULL ))) goto done;
+     font->lf.lfHeight = 100;
+     if (!font_funcs->load_font( font )) goto done;
+     if (!font_funcs->set_outline_text_metrics( font )) goto done;
