@@ -131,7 +131,7 @@ XWayland is untested.
 Wine's own Wayland driver, close all LinDobe apps, then run
 `adobewine run reg add "HKCU\Software\Wine\Drivers" /v Graphics /d wayland /f`
 (Flatpak: `flatpak run --command=adobewine io.github.le_birnes.AdobeWine run reg add ...`). To go back, run the
-same command with `/d x11`. Known limits: pen tablets don't draw (no tablet input in the Wayland driver; WinTab
+same command with `/d x11`. `adobewine setup` keeps your choice. Known limits: pen tablets don't draw (no tablet input in the Wayland driver; WinTab
 needs X11), Illustrator's AI Assistant panel stays empty, Acrobat's first-run tour bubble is invisible (Esc closes
 it), and a floating Photoshop panel can't be dragged by its title bar.
 
