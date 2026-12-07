@@ -380,6 +380,9 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0231 (2026-12-07, #92): winewayland: an owned toplevel gets the nearest toplevel up its owner chain as xdg parent,
   not only its direct owner. Photoshop's floating panel (a toplevel since 0228) is owned by its drop shadow, which
   stays a subsurface; with no parent KWin stacked the panel under the main window once that was clicked.
+- 0232 (2026-12-07, contributed): winewayland: when a child window is hidden, every client surface of the toplevel
+  whose window is no longer visible is hidden too. win32u updates only surfaces in use, and Photoshop releases a
+  document view's Vulkan surface before it hides the view: the hidden document covered the shown one.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
