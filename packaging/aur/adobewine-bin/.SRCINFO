@@ -1,6 +1,6 @@
 pkgbase = adobewine-bin
 	pkgdesc = LinDobe (prebuilt): Wine 11.20 with patches for Adobe Creative Cloud apps (Photoshop, Illustrator, Premiere Pro, Audition, Media Encoder)
-	pkgver = 0.6.8
+	pkgver = 0.6.9
 	pkgrel = 1
 	url = https://github.com/le-birnes/LinDobe
 	arch = x86_64
@@ -42,7 +42,7 @@ pkgbase = adobewine-bin
 	conflicts = adobewine
 	options = !strip
 	options = !debug
-	source = https://github.com/le-birnes/LinDobe/releases/download/v0.6.8/adobewine-0.6.8-x86_64.tar.zst
-	sha256sums = 2d5b61264ca6a04590f5ce862be836f5c055e51712dd4c2754b52efcbe27835c
+	source = https://github.com/le-birnes/LinDobe/releases/download/v0.6.9/adobewine-0.6.9-x86_64.tar.zst
+	sha256sums = 9dc6bc9270a31d326f22cb12d4758052111b8f6086e1f518623b8daa4ed5fe4a
 
 pkgname = adobewine-bin
