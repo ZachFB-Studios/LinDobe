@@ -355,6 +355,10 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   Protocol 971 -> 972.
 - 0223 (2026-12-07, contributed): ntdll: files seen without reparse / DOS-attribute xattrs are remembered by device, inode and ctime
   (ctime over 1 s old), so get_file_info skips two xattr reads per stat.
+- 0224 (2026-12-07, contributed): ntdll: directory listings are reused for case-insensitive misses while the directory's dev/ino/mtime
+  match, this process changed nothing in it, the listing is under 3 s old and the directory was unmodified for 3 s
+  before the read; a hit is checked with fstatat. Known limit: a file another process creates in a long-unchanged
+  directory whose mtime doesn't change (mergerfs with several branches) can stay invisible for up to 3 s.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
