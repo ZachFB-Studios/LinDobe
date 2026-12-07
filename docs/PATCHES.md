@@ -179,5 +179,6 @@ to WineHQ; help with that is very welcome.
 | 0219 | winewayland | Native Wayland driver: menus and flyouts drawn by the app stay attached to their window when activated, so they open where the app puts them (After Effects dropdowns were centred on the monitor). Contributed (#88) |
 | 0220 | win32u | Child fonts reuse their face's font file info instead of a path lookup + stat + xattr reads each (30-60k per Adobe launch). Contributed |
 | 0221 | ntdll, server | Loading a DLL with TLS gets all thread TEBs in one request instead of three per thread. Protocol 970 -> 971. Contributed |
+| 0222 | win32u, server | SetWindowPos skips the window shape request when no shape is set. Protocol 971 -> 972. Contributed |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
