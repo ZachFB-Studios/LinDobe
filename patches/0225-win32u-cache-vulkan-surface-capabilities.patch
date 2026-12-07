@@ -1,0 +1,139 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u: Cache Vulkan surface capabilities while the window size is unchanged.
+
+DXVK asks for the surface capabilities before every present, and the host driver answers each query with an X
+round trip (XGetWindowAttributes). The host answer is now kept per surface and physical device and reused while the
+window's client rect is unchanged and the answer is under 1 s old. The extents are still recomputed from the window
+on every call, the window check (VK_ERROR_SURFACE_LOST_KHR) still runs first, and queries with pNext chains are never
+cached.
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 4ae82630..e0990b49 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -148,6 +148,13 @@ struct surface
+     HWND hwnd;
+     struct swapchain *swapchain;  /* most recent swapchain */
+     BOOL is_vkd3d;
++    /* NEUTRON surface capabilities cache, see caps_cache_get */
++    pthread_mutex_t caps_lock;
++    BOOL caps_valid;
++    VkPhysicalDevice caps_device;
++    RECT caps_rect;
++    ULONGLONG caps_time;
++    VkSurfaceCapabilitiesKHR caps;
+ };
+ 
+ static struct surface *surface_from_handle( VkSurfaceKHR handle )
+@@ -1564,6 +1571,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
+ 
+     if (!(surface = calloc( 1, sizeof(*surface) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    pthread_mutex_init( &surface->caps_lock, NULL );
+ 
+     /* Windows allows surfaces to be created with no HWND, they return VK_ERROR_SURFACE_LOST_KHR later */
+     if (!(surface->hwnd = create_info->hwnd))
+@@ -1586,6 +1594,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+     {
+         if (surface->client) client_surface_release( surface->client );
+         if (dummy) NtUserDestroyWindow( dummy );
++        pthread_mutex_destroy( &surface->caps_lock );
+         free( surface );
+         return res;
+     }
+@@ -1621,6 +1630,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+ 
+     instance->p_remove_object( instance, &surface->obj.obj );
+ 
++    pthread_mutex_destroy( &surface->caps_lock );
+     free( surface );
+ }
+ 
+@@ -1631,6 +1641,45 @@ static BOOL get_surface_rect( HWND hwnd, RECT *rect, struct ratio dpi )
+     return TRUE;
+ }
+ 
++/* NEUTRON surface capabilities cache: DXVK asks for the surface capabilities before every present, and the host
++ * driver answers each query with an X round trip to the X server (XGetWindowAttributes). Remember the host answer
++ * per surface and physical device, and reuse it while the window's client rect is unchanged and the answer is under
++ * 1 s old. The extents are recomputed from the window on every call anyway (adjust_surface_capabilities), and the
++ * window check that reports VK_ERROR_SURFACE_LOST_KHR still runs first. Only plain queries are cached (no pNext
++ * chains). */
++static ULONGLONG caps_now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static BOOL caps_cache_get( struct surface *surface, VkPhysicalDevice device, VkSurfaceCapabilitiesKHR *caps, RECT *rect )
++{
++    BOOL hit = FALSE;
++    if (!get_surface_rect( surface->hwnd, rect, get_dpi_for_window( surface->hwnd ) )) return FALSE;
++    pthread_mutex_lock( &surface->caps_lock );
++    if (surface->caps_valid && surface->caps_device == device && EqualRect( &surface->caps_rect, rect ) &&
++        caps_now_ms() - surface->caps_time < 1000)
++    {
++        *caps = surface->caps;
++        hit = TRUE;
++    }
++    pthread_mutex_unlock( &surface->caps_lock );
++    return hit;
++}
++
++static void caps_cache_put( struct surface *surface, VkPhysicalDevice device, const VkSurfaceCapabilitiesKHR *caps, const RECT *rect )
++{
++    pthread_mutex_lock( &surface->caps_lock );
++    surface->caps = *caps;
++    surface->caps_device = device;
++    surface->caps_rect = *rect;
++    surface->caps_time = caps_now_ms();
++    surface->caps_valid = TRUE;
++    pthread_mutex_unlock( &surface->caps_lock );
++}
++
+ static void adjust_surface_capabilities( struct vulkan_instance *instance, struct surface *surface,
+                                          VkSurfaceCapabilitiesKHR *capabilities )
+ {
+@@ -1662,11 +1711,19 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevi
+     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
+     struct surface *surface = surface_from_handle( client_surface );
+     struct vulkan_instance *instance = physical_device->instance;
++    RECT rect;
+     VkResult res;
+ 
+     if (!NtUserIsWindow( surface->hwnd )) return VK_ERROR_SURFACE_LOST_KHR;
++    if ((caps_cache_get( surface, physical_device->host.physical_device, capabilities, &rect )))
++    {
++        adjust_surface_capabilities( instance, surface, capabilities );
++        return VK_SUCCESS;
++    }
+     res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device,
+                                                        surface->obj.host.surface, capabilities );
++    if (!res && get_surface_rect( surface->hwnd, &rect, get_dpi_for_window( surface->hwnd ) ))
++        caps_cache_put( surface, physical_device->host.physical_device, capabilities, &rect );
+     if (!res) adjust_surface_capabilities( instance, surface, capabilities );
+     return res;
+ }
+@@ -1691,6 +1748,21 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilities2KHR( VkPhysicalDev
+     surface_info_host.surface = surface->obj.host.surface;
+ 
+     if (!NtUserIsWindow( surface->hwnd )) return VK_ERROR_SURFACE_LOST_KHR;
++    if (!surface_info->pNext && !capabilities->pNext)   /* plain query: same answer as the non-2 call, cached */
++    {
++        RECT rect;
++        if (caps_cache_get( surface, physical_device->host.physical_device, &capabilities->surfaceCapabilities, &rect ))
++        {
++            adjust_surface_capabilities( instance, surface, &capabilities->surfaceCapabilities );
++            return VK_SUCCESS;
++        }
++        res = instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR( physical_device->host.physical_device,
++                                                                         &surface_info_host, capabilities );
++        if (!res && get_surface_rect( surface->hwnd, &rect, get_dpi_for_window( surface->hwnd ) ))
++            caps_cache_put( surface, physical_device->host.physical_device, &capabilities->surfaceCapabilities, &rect );
++        if (!res) adjust_surface_capabilities( instance, surface, &capabilities->surfaceCapabilities );
++        return res;
++    }
+     res = instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR( physical_device->host.physical_device,
+                                                                      &surface_info_host, capabilities );
+     if (!res) adjust_surface_capabilities( instance, surface, &capabilities->surfaceCapabilities );

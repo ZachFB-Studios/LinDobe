@@ -182,5 +182,6 @@ to WineHQ; help with that is very welcome.
 | 0222 | win32u, server | SetWindowPos skips the window shape request when no shape is set. Protocol 971 -> 972. Contributed |
 | 0223 | ntdll | Files without reparse / DOS-attribute xattrs are remembered, so their xattrs aren't read on every stat. Contributed |
 | 0224 | ntdll | Directory listings are cached for case-insensitive lookups (validated by dev/ino/mtime, under 3 s old). Contributed |
+| 0225 | win32u | Vulkan surface capabilities are cached while the window size is unchanged (under 1 s old). Contributed |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
