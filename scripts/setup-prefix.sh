@@ -166,7 +166,13 @@ for tl in '{D95F7B72-4717-4D59-804E-31D7026366F9}' '{268860D4-B7CB-4DEF-A5D6-F7F
 done
 # X11 driver (through XWayland on Wayland desktops), and no window-manager decorations:
 # Adobe apps start maximised and a title bar would force a resize that leaves panels undrawn.
-wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d x11 /f >/dev/null
+# A user who turned on Wine's own Wayland driver (opt-in since 0.6.9, see docs/COMPATIBILITY.md) keeps it.
+gfx=$(wine reg query 'HKCU\Software\Wine\Drivers' /v Graphics 2>/dev/null | sed -n 's/.*REG_SZ[[:space:]]*//p' | tr -d '\r') || true  # not set yet (fresh prefix): pipefail would end setup here
+if [ "$gfx" = wayland ]; then
+    echo "Display: keeping Wine's Wayland driver (your choice; set it back with /d x11, see docs/COMPATIBILITY.md)"
+else
+    wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d x11 /f >/dev/null
+fi
 wine reg add 'HKCU\Software\Wine\X11 Driver' /v Decorated /d N /f >/dev/null
 wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null
 # HiDPI: Wine draws at 96 DPI unless told otherwise, so on a 2x or 1.5x desktop Adobe's UI is tiny.
