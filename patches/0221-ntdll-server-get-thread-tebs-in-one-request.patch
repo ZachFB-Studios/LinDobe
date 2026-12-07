@@ -1,0 +1,369 @@
+From: ZachFB-Studios
+Subject: [PATCH] ntdll/server: Get the thread TEBs in one request.
+
+Loading a DLL with a TLS directory walked every thread (NtGetNextThread + NtQueryInformationThread + NtClose: three
+server round trips per thread) under the loader lock. Adobe apps run 100-300 threads and load such DLLs repeatedly.
+The new get_thread_tebs request returns the live threads' TEBs in one call. 64-bit only (under WoW64 the TEB a 32-bit
+loader needs is not the one the server stores); the old walk stays as the fallback. Protocol 970 -> 971.
+
+Checked: 64 threads x 3 TLS DLL loads all see their TLS data; TLS walk requests 400 -> 14.
+---
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 4a36f359..ae5c40c1 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -33,6 +33,7 @@
+ #include "wine/exception.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
++#include "wine/server.h"
+ #include "ntdll_misc.h"
+ #include "ddk/ntddk.h"
+ #include "ddk/wdm.h"
+@@ -61,7 +62,9 @@ static const WCHAR pe_dir[] = L"\\aarch64-windows";
+ static const WCHAR pe_dir[] = L"";
+ #endif
+ 
+-/* we don't want to include winuser.h */
++/* we don't want to include winuser.h (wine/server.h brings its definitions in; use ours) */
++#undef RT_MANIFEST
++#undef ISOLATIONAWARE_MANIFEST_RESOURCE_ID
+ #define RT_MANIFEST                         ((ULONG_PTR)24)
+ #define ISOLATIONAWARE_MANIFEST_RESOURCE_ID ((ULONG_PTR)2)
+ 
+@@ -1325,6 +1328,72 @@ static BOOL is_dll_native_subsystem( LDR_DATA_TABLE_ENTRY *mod, const IMAGE_NT_H
+     return TRUE;
+ }
+ 
++/* allocate module TLS slot i in one thread; 1 = done or skipped, 0 / -1 = what alloc_tls_slot returns on failure */
++static int init_thread_tls_slot( TEB *teb, ULONG i, UINT old_module_count, const IMAGE_TLS_DIRECTORY *dir, ULONG size )
++{
++    void *new_ptr;
++
++    if (!teb->ThreadLocalStoragePointer)
++    {
++        /* Thread is not initialized by loader yet or already teared down. */
++        TRACE( "thread %04lx NULL tls block.\n", HandleToULong(teb->ClientId.UniqueThread) );
++        return 1;
++    }
++
++    if (old_module_count < tls_module_count)
++    {
++        void **old = teb->ThreadLocalStoragePointer;
++        void **new = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_module_count * sizeof(*new));
++
++        if (!new) return 0;
++        if (old) memcpy( new, old, old_module_count * sizeof(*new) );
++        teb->ThreadLocalStoragePointer = new;
++        TRACE( "thread %04lx tls block %p -> %p\n", HandleToULong(teb->ClientId.UniqueThread), old, new );
++        /* FIXME: can't free old block here, should be freed at thread exit */
++    }
++
++    if (!(new_ptr = RtlAllocateHeap( GetProcessHeap(), 0, size + dir->SizeOfZeroFill ))) return -1;
++    memcpy( new_ptr, (void *)dir->StartAddressOfRawData, size );
++    memset( (char *)new_ptr + size, 0, dir->SizeOfZeroFill );
++
++    TRACE( "thread %04lx slot %lu: %lu/%lu bytes at %p\n",
++           HandleToULong(teb->ClientId.UniqueThread), i, size, dir->SizeOfZeroFill, new_ptr );
++
++    RtlFreeHeap( GetProcessHeap(), 0,
++                 InterlockedExchangePointer( (void **)teb->ThreadLocalStoragePointer + i, new_ptr ));
++    return 1;
++}
++
++#ifdef _WIN64
++/* NEUTRON tls-teb-list: walking the threads with NtGetNextThread + NtQueryInformationThread + NtClose costs three
++ * server round trips per thread, under the loader lock, for every DLL with a TLS directory that gets loaded (Adobe
++ * apps run 100-300 threads and load such DLLs repeatedly). Ask the server for all TEBs at once instead. Returns
++ * NULL (caller falls back to the walk) if the request is unavailable or fails. 64-bit only: under WoW64 the TEB
++ * a 32-bit loader needs is not the one the server stores. */
++static ULONG64 *get_thread_tebs( unsigned int *count )
++{
++    unsigned int alloc = 64;
++    ULONG64 *tebs;
++    NTSTATUS status;
++
++    for (;;)
++    {
++        if (!(tebs = RtlAllocateHeap( GetProcessHeap(), 0, alloc * sizeof(*tebs) ))) return NULL;
++        SERVER_START_REQ( get_thread_tebs )
++        {
++            wine_server_set_reply( req, tebs, alloc * sizeof(*tebs) );
++            status = wine_server_call( req );
++            *count = reply->count;
++        }
++        SERVER_END_REQ;
++        if (!status && *count <= alloc) return tebs;
++        RtlFreeHeap( GetProcessHeap(), 0, tebs );
++        if (status != STATUS_BUFFER_TOO_SMALL || *count <= alloc) return NULL;
++        alloc = *count + 16;
++    }
++}
++#endif
++
+ /*************************************************************************
+  *		alloc_tls_slot
+  *
+@@ -1338,6 +1407,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+     void *new_ptr;
+     UINT old_module_count = tls_module_count;
+     HANDLE thread = NULL, next;
++    int ret;
+ 
+     if (!(dir = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &size )))
+         return FALSE;
+@@ -1368,6 +1438,26 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+     }
+ 
+     /* allocate the data block in all running threads */
++#ifdef _WIN64
++    {
++        unsigned int count, j;
++        ULONG64 *tebs;
++
++        if ((tebs = get_thread_tebs( &count )))
++        {
++            for (j = 0; j < count; j++)
++            {
++                if ((ret = init_thread_tls_slot( (TEB *)(ULONG_PTR)tebs[j], i, old_module_count, dir, size )) != 1)
++                {
++                    RtlFreeHeap( GetProcessHeap(), 0, tebs );
++                    return ret;
++                }
++            }
++            RtlFreeHeap( GetProcessHeap(), 0, tebs );
++            goto done;
++        }
++    }
++#endif
+     while (!NtGetNextThread( GetCurrentProcess(), thread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next ))
+     {
+         THREAD_BASIC_INFORMATION tbi;
+@@ -1381,37 +1471,13 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+             continue;
+         }
+         teb = tbi.TebBaseAddress;
+-        if (!teb->ThreadLocalStoragePointer)
+-        {
+-            /* Thread is not initialized by loader yet or already teared down. */
+-            TRACE( "thread %04lx NULL tls block.\n", HandleToULong(tbi.ClientId.UniqueThread) );
+-            continue;
+-        }
+-
+-        if (old_module_count < tls_module_count)
+-        {
+-            void **old = teb->ThreadLocalStoragePointer;
+-            void **new = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_module_count * sizeof(*new));
+-
+-            if (!new) return FALSE;
+-            if (old) memcpy( new, old, old_module_count * sizeof(*new) );
+-            teb->ThreadLocalStoragePointer = new;
+-            TRACE( "thread %04lx tls block %p -> %p\n", HandleToULong(teb->ClientId.UniqueThread), old, new );
+-            /* FIXME: can't free old block here, should be freed at thread exit */
+-        }
+-
+-        if (!(new_ptr = RtlAllocateHeap( GetProcessHeap(), 0, size + dir->SizeOfZeroFill ))) return -1;
+-        memcpy( new_ptr, (void *)dir->StartAddressOfRawData, size );
+-        memset( (char *)new_ptr + size, 0, dir->SizeOfZeroFill );
+-
+-        TRACE( "thread %04lx slot %lu: %lu/%lu bytes at %p\n",
+-               HandleToULong(teb->ClientId.UniqueThread), i, size, dir->SizeOfZeroFill, new_ptr );
+-
+-        RtlFreeHeap( GetProcessHeap(), 0,
+-                     InterlockedExchangePointer( (void **)teb->ThreadLocalStoragePointer + i, new_ptr ));
++        if ((ret = init_thread_tls_slot( teb, i, old_module_count, dir, size )) != 1) return ret;
+     }
+     if (thread) NtClose( thread );
+ 
++#ifdef _WIN64
++done:
++#endif
+     *(DWORD *)dir->AddressOfIndex = i;
+     tls_dirs[i] = *dir;
+     return TRUE;
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index dad868c8..e351b015 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6081,6 +6081,20 @@ struct get_next_thread_reply
+ };
+ 
+ 
++struct get_thread_tebs_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++};
++struct get_thread_tebs_reply
++{
++    struct reply_header __header;
++    unsigned int   count;
++    /* VARARG(tebs,uints64); */
++    char __pad_12[4];
++};
++
++
+ 
+ struct set_keyboard_repeat_request
+ {
+@@ -6594,6 +6608,7 @@ enum request
+     REQ_resume_process,
+     REQ_get_next_process,
+     REQ_get_next_thread,
++    REQ_get_thread_tebs,
+     REQ_set_keyboard_repeat,
+     REQ_get_inproc_sync_fd,
+     REQ_get_inproc_alert_fd,
+@@ -6912,6 +6927,7 @@ union generic_request
+     struct resume_process_request resume_process_request;
+     struct get_next_process_request get_next_process_request;
+     struct get_next_thread_request get_next_thread_request;
++    struct get_thread_tebs_request get_thread_tebs_request;
+     struct set_keyboard_repeat_request set_keyboard_repeat_request;
+     struct get_inproc_sync_fd_request get_inproc_sync_fd_request;
+     struct get_inproc_alert_fd_request get_inproc_alert_fd_request;
+@@ -7228,6 +7244,7 @@ union generic_reply
+     struct resume_process_reply resume_process_reply;
+     struct get_next_process_reply get_next_process_reply;
+     struct get_next_thread_reply get_next_thread_reply;
++    struct get_thread_tebs_reply get_thread_tebs_reply;
+     struct set_keyboard_repeat_reply set_keyboard_repeat_reply;
+     struct get_inproc_sync_fd_reply get_inproc_sync_fd_reply;
+     struct get_inproc_alert_fd_reply get_inproc_alert_fd_reply;
+@@ -7242,6 +7259,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 970
++#define SERVER_PROTOCOL_VERSION 971
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 25e3fccd..478f1dd7 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4234,6 +4234,13 @@ struct handle_info
+     obj_handle_t handle;       /* next thread handle */
+ @END
+ 
++/* NEUTRON tls-teb-list: TEBs of the current process's live threads, in one request (loader TLS slot allocation) */
++@REQ(get_thread_tebs)
++@REPLY
++    unsigned int   count;         /* number of threads with a TEB (may exceed what fits in the reply) */
++    VARARG(tebs,uints64);         /* their TEB addresses */
++@END
++
+ 
+ /* Setup keyboard auto-repeat */
+ @REQ(set_keyboard_repeat)
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index a91316eb..b7483160 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -306,6 +306,7 @@ DECL_HANDLER(suspend_process);
+ DECL_HANDLER(resume_process);
+ DECL_HANDLER(get_next_process);
+ DECL_HANDLER(get_next_thread);
++DECL_HANDLER(get_thread_tebs);
+ DECL_HANDLER(set_keyboard_repeat);
+ DECL_HANDLER(get_inproc_sync_fd);
+ DECL_HANDLER(get_inproc_alert_fd);
+@@ -621,6 +622,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_resume_process,
+     (req_handler)req_get_next_process,
+     (req_handler)req_get_next_thread,
++    (req_handler)req_get_thread_tebs,
+     (req_handler)req_set_keyboard_repeat,
+     (req_handler)req_get_inproc_sync_fd,
+     (req_handler)req_get_inproc_alert_fd,
+@@ -2340,6 +2342,9 @@ C_ASSERT( offsetof(struct get_next_thread_request, flags) == 28 );
+ C_ASSERT( sizeof(struct get_next_thread_request) == 32 );
+ C_ASSERT( offsetof(struct get_next_thread_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct get_next_thread_reply) == 16 );
++C_ASSERT( sizeof(struct get_thread_tebs_request) == 16 );
++C_ASSERT( offsetof(struct get_thread_tebs_reply, count) == 8 );
++C_ASSERT( sizeof(struct get_thread_tebs_reply) == 16 );
+ C_ASSERT( offsetof(struct set_keyboard_repeat_request, enable) == 12 );
+ C_ASSERT( offsetof(struct set_keyboard_repeat_request, delay) == 16 );
+ C_ASSERT( offsetof(struct set_keyboard_repeat_request, period) == 20 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 7e8eb1dc..64719fdc 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3416,6 +3416,16 @@ static void dump_get_next_thread_reply( const struct get_next_thread_reply *req
+     fprintf( stderr, " handle=%04x", req->handle );
+ }
+ 
++static void dump_get_thread_tebs_request( const struct get_thread_tebs_request *req )
++{
++}
++
++static void dump_get_thread_tebs_reply( const struct get_thread_tebs_reply *req )
++{
++    fprintf( stderr, " count=%08x", req->count );
++    dump_varargs_uints64( ", tebs=", cur_size );
++}
++
+ static void dump_set_keyboard_repeat_request( const struct set_keyboard_repeat_request *req )
+ {
+     fprintf( stderr, " enable=%d", req->enable );
+@@ -3865,6 +3875,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_resume_process_request,
+     (dump_func)dump_get_next_process_request,
+     (dump_func)dump_get_next_thread_request,
++    (dump_func)dump_get_thread_tebs_request,
+     (dump_func)dump_set_keyboard_repeat_request,
+     (dump_func)dump_get_inproc_sync_fd_request,
+     (dump_func)dump_get_inproc_alert_fd_request,
+@@ -4180,6 +4191,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     (dump_func)dump_get_next_process_reply,
+     (dump_func)dump_get_next_thread_reply,
++    (dump_func)dump_get_thread_tebs_reply,
+     (dump_func)dump_set_keyboard_repeat_reply,
+     (dump_func)dump_get_inproc_sync_fd_reply,
+     (dump_func)dump_get_inproc_alert_fd_reply,
+@@ -4495,6 +4507,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "resume_process",
+     "get_next_process",
+     "get_next_thread",
++    "get_thread_tebs",
+     "set_keyboard_repeat",
+     "get_inproc_sync_fd",
+     "get_inproc_alert_fd",
+diff --git a/server/thread.c b/server/thread.c
+index bb9728f6..0e4f8aa4 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -2389,6 +2389,31 @@ DECL_HANDLER(get_next_thread)
+ }
+ 
+ 
++/* NEUTRON tls-teb-list: the TEBs of the calling process's live, non-system threads (the threads get_next_thread
++ * would return, minus ones already removed from the process). Lets the loader allocate a new TLS slot in every thread
++ * with one request instead of three per thread. */
++DECL_HANDLER(get_thread_tebs)
++{
++    struct thread *thread;
++    unsigned int count = 0, i = 0;
++    client_ptr_t *tebs;
++
++    LIST_FOR_EACH_ENTRY( thread, &current->process->thread_list, struct thread, proc_entry )
++        if (!thread->is_system && thread->teb) count++;
++
++    reply->count = count;
++    if (count * sizeof(*tebs) > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return;
++    }
++    if (!count || !(tebs = set_reply_data_size( count * sizeof(*tebs) ))) return;
++
++    LIST_FOR_EACH_ENTRY( thread, &current->process->thread_list, struct thread, proc_entry )
++        if (!thread->is_system && thread->teb && i < count) tebs[i++] = thread->teb;
++}
++
++
+ /* Get the in-process synchronization fd for the current thread user APC alerts */
+ DECL_HANDLER(get_inproc_alert_fd)
+ {

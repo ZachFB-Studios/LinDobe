@@ -347,6 +347,9 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0220 (2026-12-07, contributed): win32u: font linking's child fonts reuse their face's font file info (kept after the first
   successful query; failures not cached) instead of a path lookup + stat + xattr reads each: 30-60k file queries
   per Adobe launch, 31-39% of the launch on a FUSE file system.
+- 0221 (2026-12-07, contributed): ntdll/server: a DLL with a TLS directory gets the live threads' TEBs in one get_thread_tebs
+  request instead of three round trips per thread under the loader lock (64-bit; the old walk stays as fallback).
+  TLS walk requests 400 -> 14 for 64 threads. Protocol 970 -> 971.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
