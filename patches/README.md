@@ -366,6 +366,11 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   swapchain, only for swapchains created at the window's size.
 - 0227 (2026-12-07, contributed): kernelbase: EnumProcessModulesEx and co. on a real handle to the calling process read the loader
   list directly instead of one read_process_memory per read (After Effects: 48.6k in 3.5 min -> ~0).
+- 0228 (2026-12-07, contributed): winewayland: a no-activate popup without caption that is owned by a window, holds child windows and
+  is neither a tool window nor topmost is a toplevel again (0219 made it a subsurface). Photoshop's and Illustrator's
+  floating panels (OWL.Dock, layered) were stuck to the main window and drawn away from their position. Drop
+  shadows and drag images (no children), unowned popups (After Effects' edit fields) and tool-window menus stay
+  subsurfaces.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

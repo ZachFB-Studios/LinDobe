@@ -185,5 +185,6 @@ to WineHQ; help with that is very welcome.
 | 0225 | win32u | Vulkan surface capabilities are cached while the window size is unchanged (under 1 s old). Contributed |
 | 0226 | win32u | Out-of-date is returned before an old-size swapchain image is acquired: no stretched frame after a resize. Contributed |
 | 0227 | kernelbase | Module enumeration on a handle to the calling process reads the loader list directly. Contributed |
+| 0228 | winewayland | Native Wayland driver: floating panels (Photoshop, Illustrator) are windows of their own instead of stuck to the main window. Contributed |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

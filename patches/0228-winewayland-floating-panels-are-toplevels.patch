@@ -1,0 +1,33 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Floating panels are toplevels.
+
+A floating panel (Photoshop's and Illustrator's tabs torn out of the dock: an "OWL.Dock" popup) is a no-activate
+popup without caption, owned by the app's window, that holds child windows. 0219 kept every no-activate popup
+unmanaged, so the panel became a subsurface of the window under it: it moved only with that window, the compositor
+could not move it, and it was drawn away from its Win32 position. Such a popup is now managed when it is not a tool
+window or topmost (menus, flyouts, dropdowns and tooltips are), so it is a window of its own. The panel is layered
+(rounded corners), so layered popups qualify; drop shadows and drag images are layered too but have no child
+windows and stay subsurfaces. Unowned popups stay subsurfaces (After Effects draws value edit fields in them), as
+do After Effects' dropdowns and Photoshop's tool flyouts, which are tool windows.
+---
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 2c35c41c..902c0592 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -410,6 +410,16 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+      * at the position the app chose. As an xdg_toplevel the compositor placed it (centred on the monitor), since
+      * Wayland gives a toplevel no position. Full-screen popups are still managed below. */
+     ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
++    /* A floating panel (Photoshop's and Illustrator's tabs torn out of the dock: an "OWL.Dock" popup, layered for
++     * its rounded corners) is a no-activate popup owned by the app's window that holds child windows and is neither
++     * a tool window nor topmost (menus, flyouts and tooltips are; drop shadows and drag images have no children).
++     * It is a window of its own: as a subsurface it was stuck to the window under it and could not be moved.
++     * Unowned ones stay unmanaged (After Effects draws its Home screen and value edit fields in such popups). */
++    if ((style & WS_POPUP) && !(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) && !fullscreen &&
++        (ex_style & WS_EX_NOACTIVATE) &&
++        !(ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) &&
++        NtUserGetWindowRelative(hwnd, GW_OWNER) && NtUserGetWindowRelative(hwnd, GW_CHILD))
++        return TRUE;
+     if ((style & WS_POPUP) && !(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) && !fullscreen &&
+         (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !(ex_style & WS_EX_APPWINDOW))
+         return FALSE;
