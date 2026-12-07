@@ -383,6 +383,10 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0232 (2026-12-07, contributed): winewayland: when a child window is hidden, every client surface of the toplevel
   whose window is no longer visible is hidden too. win32u updates only surfaces in use, and Photoshop releases a
   document view's Vulkan surface before it hides the view: the hidden document covered the shown one.
+- 0233 (2026-12-07, contributed): winewayland: the restack lists the toplevel's subtree once and splits only ranges
+  that hold a client surface (one sibling list request each), instead of a get_window_tree request per window
+  (~9 ms of wineserver time per restack in Photoshop); no user lock in it (deadlocked with SetWindowPos waiting
+  for a window surface lock); WS_CLIPCHILDREN is read on surface update.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
