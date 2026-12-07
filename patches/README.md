@@ -364,6 +364,8 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0226 (2026-12-07, contributed): win32u: VK_ERROR_OUT_OF_DATE_KHR is returned before an old-size swapchain image is acquired after a
   resize, so no stretched frame is presented (After Effects: 13 -> 0 stretched resize frames in 3.5 min). Once per
   swapchain, only for swapchains created at the window's size.
+- 0227 (2026-12-07, contributed): kernelbase: EnumProcessModulesEx and co. on a real handle to the calling process read the loader
+  list directly instead of one read_process_memory per read (After Effects: 48.6k in 3.5 min -> ~0).
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.
