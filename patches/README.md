@@ -327,6 +327,23 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
   redraw_window 8,911 -> 2,071 per minute. Protocol 969 -> 970.
 - 0214 (2026-12-04, #84, contributed): win32u: SetCursor with the cursor the thread input already has skips the
   server. After Effects: set_cursor 3,175 -> 24 per minute.
+- 0215 (2026-12-05, #88, contributed): winewayland/win32u/winevulkan: child window surfaces on the native Wayland
+  driver. Client subsurfaces restacked in paint order, one client surface per window, positions updated on child
+  moves, hidden ones kept mapped, a repaint after a resize without a present, MAILBOX + a 50 ms present-wait cap for
+  child swap chains, and GDI children (Edit fields) copied into overlays above a parent's client surface. After
+  Effects: panels drew black / grey, dialog fields black, 12-22 s present stalls, froze on a hidden workspace.
+- 0216 (2026-12-05, #88, contributed): winewayland: a maximized configure whose size isn't the monitor's work area
+  is a normal window (Hyprland tiles report maximized; Photoshop's window was blank, Illustrator's content missing),
+  and dialogs get their owner as xdg parent (compositors float them instead of tiling them into a strip).
+- 0217 (2026-12-05, #88, contributed): winewayland: a configure moves the Win32 rect back inside its monitor
+  (Wayland gives no position; Photoshop's clicks past the screen edge were clamped onto one column).
+- 0218 (2026-12-05, #88, contributed): winewayland: drag and drop from Wayland clients. Each process gets a
+  wl_data_device (v3) for drag and drop; text/uri-list becomes CF_HDROP (file:// URIs to DOS paths), else UTF-8 text
+  becomes CF_UNICODETEXT, through win32u's WINE_DRAG_DROP_* calls like XDND. Files dragged from Dolphin into
+  Photoshop did nothing on the Wayland driver.
+- 0219 (2026-12-05, #88, contributed): winewayland: a captionless tool / no-activate popup stays unmanaged when the
+  app activates it, so it is a subsurface at the app's position instead of an xdg_toplevel the compositor places
+  (After Effects' resolution dropdown opened centred on the monitor).
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

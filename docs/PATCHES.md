@@ -172,5 +172,10 @@ to WineHQ; help with that is very welcome.
 | 0212 | win32u | Offscreen swapchains paced for FIFO share one refresh grid, so they no longer wait for each other's vsync sleep. Contributed (#84) |
 | 0213 | win32u, server | Invalidations already covered by one the thread sent are skipped while the desktop's paint serial is unchanged. Contributed (#84) |
 | 0214 | win32u | `SetCursor` with the cursor that is already set skips the server. Contributed (#84) |
+| 0215 | winewayland, win32u, winevulkan | Native Wayland driver: child window surfaces in paint order, GDI children (Edit fields) shown above swap-chain panels, MAILBOX and a 50 ms present-wait cap for child swap chains so a hidden workspace no longer freezes After Effects. Contributed (#88) |
+| 0216 | winewayland | Native Wayland driver: a maximized configure that isn't the monitor's work area is treated as a normal window (Photoshop / Illustrator content no longer cropped), and dialogs get their owner as xdg parent so compositors float them. Contributed (#88) |
+| 0217 | winewayland | Native Wayland driver: the Win32 window rect is kept inside its monitor, so clicks aren't clamped onto one column. Contributed (#88) |
+| 0218 | winewayland | Native Wayland driver: drag and drop from Wayland apps. Files dropped from a file manager arrive as CF_HDROP, text as CF_UNICODETEXT (own wl_data_device when the clipboard uses wlr-data-control). Contributed (#88) |
+| 0219 | winewayland | Native Wayland driver: menus and flyouts drawn by the app stay attached to their window when activated, so they open where the app puts them (After Effects dropdowns were centred on the monitor). Contributed (#88) |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).

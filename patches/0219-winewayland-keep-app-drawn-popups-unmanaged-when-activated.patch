@@ -1,0 +1,50 @@
+From e1f80302b16d75263f9af0d4593e6e24eae89507 Mon Sep 17 00:00:00 2001
+From: chikafuji <zachfb123456789>
+Date: Sat, 5 Dec 2026 22:28:07 -0600
+Subject: [PATCH] winewayland: Keep app-drawn popups unmanaged when activated.
+
+A popup without caption, frame or system menu that is a tool window or
+no-activate window (a menu or flyout drawn by the app) became managed as
+soon as the app activated it, so it was an xdg_toplevel: the compositor
+placed it (Hyprland centred it on the monitor), because Wayland gives a
+toplevel no position. After Effects' resolution dropdown opened in the
+middle of the screen instead of under its button.
+
+Such popups now stay unmanaged, a subsurface of the window under them at
+the position the app chose. Full-screen popups are still managed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/window.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index fac8e4a1..2c35c41c 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -405,6 +405,14 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+     /* child windows are not managed */
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
++    /* A bare tool or no-activate popup (a menu or flyout drawn by the app: After Effects' dropdowns, Photoshop's
++     * tool flyouts) stays unmanaged even when the app activates it, so it is a subsurface of the window under it,
++     * at the position the app chose. As an xdg_toplevel the compositor placed it (centred on the monitor), since
++     * Wayland gives a toplevel no position. Full-screen popups are still managed below. */
++    ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
++    if ((style & WS_POPUP) && !(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) && !fullscreen &&
++        (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !(ex_style & WS_EX_APPWINDOW))
++        return FALSE;
+     /* activated windows are managed */
+     if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
+     if (hwnd == get_active_window()) return TRUE;
+@@ -420,7 +428,6 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+         if (fullscreen) return TRUE;
+     }
+     /* application windows are managed */
+-    ex_style = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
+     if (ex_style & WS_EX_APPWINDOW) return TRUE;
+     /* windows that own popups are managed */
+     if (has_owned_popups(hwnd)) return TRUE;
+-- 
+2.56.1
+

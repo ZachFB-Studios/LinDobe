@@ -1,0 +1,666 @@
+From 5063aa211073309f1b437a91c90f75db59d4b290 Mon Sep 17 00:00:00 2001
+From: chikafuji <zachfb123456789>
+Date: Sat, 5 Dec 2026 20:24:56 -0600
+Subject: [PATCH] winewayland: Accept drag and drop from Wayland clients.
+
+Files dragged from a Wayland app (a file manager) could not be dropped on
+a Wine window: the driver never created a wl_data_device when the
+compositor offers wlr-data-control for the clipboard, so no drag events
+reached it.
+
+Each process now gets its own wl_data_device (wl_data_device_manager v3)
+for drag and drop. The event thread records the offer and posts
+WM_WAYLAND_DND to the window; the window's thread reads the data and
+calls the drag and drop entry points of win32u (WINE_DRAG_DROP_ENTER,
+DRAG, DROP, LEAVE), as the X11 driver does for XDND.
+
+text/uri-list becomes CF_HDROP (file:// URIs, %xx decoded, mapped to DOS
+paths), else text/plain;charset=utf-8 becomes CF_UNICODETEXT. Actions
+copy and move map to DROPEFFECT_COPY / DROPEFFECT_MOVE, and the offer is
+finished after an accepted drop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland.c             |   8 +-
+ dlls/winewayland.drv/wayland_data_device.c | 537 +++++++++++++++++++++
+ dlls/winewayland.drv/waylanddrv.h          |   3 +
+ dlls/winewayland.drv/window.c              |   3 +
+ 4 files changed, 550 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d6..50ffc465 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -152,6 +152,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         {
+             wayland_data_device_init();
+         }
++        if (process_wayland.wl_data_device_manager) wayland_dnd_init();
+     }
+     else if (strcmp(interface, "wp_viewporter") == 0)
+     {
+@@ -187,7 +188,8 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+     else if (strcmp(interface, "wl_data_device_manager") == 0)
+     {
+         process_wayland.wl_data_device_manager =
+-            wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
++            wl_registry_bind(registry, id, &wl_data_device_manager_interface,
++                             version < 3 ? version : 3);
+     }
+     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
+     {
+@@ -330,6 +332,10 @@ BOOL wayland_process_init(void)
+     wl_display_roundtrip_queue(process_wayland.wl_display, process_wayland.wl_event_queue);
+     wl_display_roundtrip_queue(process_wayland.wl_display, process_wayland.wl_event_queue);
+ 
++    /* Drag and drop needs a wl_data_device in every process with windows (the clipboard one may live in the
++     * desktop process only, when the compositor has wlr-data-control). */
++    wayland_dnd_init();
++
+     /* Check for required protocol globals. */
+     if (!process_wayland.wl_compositor)
+     {
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+index 4683025c..b2dfce77 100644
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -24,10 +24,12 @@
+ 
+ #include "config.h"
+ 
++#include <ctype.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <unistd.h>
++#include <poll.h>
+ 
+ #include "waylanddrv.h"
+ #include "wine/debug.h"
+@@ -374,9 +376,20 @@ static void data_offer_offer(void *data, struct wl_data_offer *wl_data_offer, co
+     data_control_offer_offer(data, NULL, type);
+ }
+ 
++static void data_offer_source_actions(void *data, struct wl_data_offer *wl_data_offer, uint32_t source_actions)
++{
++}
++
++static void data_offer_action(void *data, struct wl_data_offer *wl_data_offer, uint32_t dnd_action)
++{
++}
++
++/* wl_data_device_manager is bound at version 3 (drag and drop actions), so offers send all three events */
+ static const struct wl_data_offer_listener data_offer_listener =
+ {
+     data_offer_offer,
++    data_offer_source_actions,
++    data_offer_action,
+ };
+ 
+ static void wayland_data_offer_create(void *offer_proxy)
+@@ -941,3 +954,527 @@ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
+ 
+     return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserDefWindowProc, FALSE);
+ }
++
++/**********************************************************************
++ *          Drag and drop (into Wine windows)
++ *
++ * A wl_data_device of its own in every process. Its events arrive on the driver's event thread, which only
++ * records the drag and posts WM_WAYLAND_DND to the target window: the window's own thread reads the data and
++ * calls into the drag-drop machinery, since IDropTarget::Drop may run a modal loop (a dialog after opening the
++ * dropped file) and the event thread must keep dispatching. Files (text/uri-list) arrive as CF_HDROP, text as
++ * CF_UNICODETEXT.
++ */
++
++enum { DND_ENTER, DND_MOTION, DND_DROP, DND_LEAVE };
++
++#ifndef DROPEFFECT_COPY   /* oleidl.h values */
++#define DROPEFFECT_NONE 0
++#define DROPEFFECT_COPY 1
++#define DROPEFFECT_MOVE 2
++#define DROPEFFECT_LINK 4
++#endif
++
++struct dnd_offer
++{
++    struct wl_data_offer *wl_data_offer;
++    struct wl_array types;
++    uint32_t source_actions;
++};
++
++static struct
++{
++    pthread_mutex_t mutex;
++    struct wl_data_device *wl_data_device;
++    struct wl_seat *wl_seat;        /* seat the device belongs to */
++    struct dnd_offer *offer;        /* offer of the current drag (NULL: none / no data) */
++    const char *mime_type;          /* the type we accepted */
++    HWND hwnd;                      /* window of the surface under the drag */
++    uint32_t serial;                /* enter serial, for wl_data_offer_accept */
++    wl_fixed_t x, y;                /* surface-local position */
++    UINT generation;                /* bumped by every enter: stale messages are ignored */
++    BOOL entered, dropped, left, motion_pending;   /* left: the pointer left before the window thread caught up */
++} dnd = {.mutex = PTHREAD_MUTEX_INITIALIZER};
++
++static void dnd_offer_destroy(struct dnd_offer *offer)
++{
++    char **p;
++    if (!offer) return;
++    wl_data_offer_destroy(offer->wl_data_offer);
++    wl_array_for_each(p, &offer->types) free(*p);
++    wl_array_release(&offer->types);
++    free(offer);
++}
++
++static void dnd_offer_offer(void *data, struct wl_data_offer *wl_data_offer, const char *type)
++{
++    struct dnd_offer *offer = data;
++    char **p;
++    if ((p = wl_array_add(&offer->types, sizeof(*p)))) *p = strdup(type);
++}
++
++static void dnd_offer_source_actions(void *data, struct wl_data_offer *wl_data_offer, uint32_t source_actions)
++{
++    struct dnd_offer *offer = data;
++    pthread_mutex_lock(&dnd.mutex);
++    offer->source_actions = source_actions;
++    pthread_mutex_unlock(&dnd.mutex);
++}
++
++static void dnd_offer_action(void *data, struct wl_data_offer *wl_data_offer, uint32_t dnd_action)
++{
++}
++
++static const struct wl_data_offer_listener dnd_offer_listener =
++{
++    dnd_offer_offer,
++    dnd_offer_source_actions,
++    dnd_offer_action,
++};
++
++static void dnd_device_data_offer(void *data, struct wl_data_device *wl_data_device,
++                                  struct wl_data_offer *wl_data_offer)
++{
++    struct dnd_offer *offer;
++
++    if (!(offer = calloc(1, sizeof(*offer))))
++    {
++        wl_data_offer_destroy(wl_data_offer);
++        return;
++    }
++    offer->wl_data_offer = wl_data_offer;
++    wl_array_init(&offer->types);
++    wl_data_offer_add_listener(wl_data_offer, &dnd_offer_listener, offer);
++}
++
++static void dnd_post(HWND hwnd, WPARAM what, UINT generation)
++{
++    if (hwnd) NtUserPostMessage(hwnd, WM_WAYLAND_DND, what, generation);
++}
++
++static void dnd_device_enter(void *data, struct wl_data_device *wl_data_device, uint32_t serial,
++                             struct wl_surface *wl_surface, wl_fixed_t x, wl_fixed_t y,
++                             struct wl_data_offer *wl_data_offer)
++{
++    struct dnd_offer *old = NULL;
++    HWND hwnd;
++    UINT generation;
++
++    /* The wl_surface user data is the HWND and stays valid for the surface's lifetime. */
++    hwnd = wl_surface ? wl_surface_get_user_data(wl_surface) : NULL;
++
++    pthread_mutex_lock(&dnd.mutex);
++    if (dnd.offer && !dnd.dropped) old = dnd.offer;
++    dnd.offer = wl_data_offer ? wl_data_offer_get_user_data(wl_data_offer) : NULL;
++    dnd.mime_type = NULL;
++    dnd.hwnd = hwnd;
++    dnd.serial = serial;
++    dnd.x = x;
++    dnd.y = y;
++    dnd.entered = dnd.dropped = dnd.left = dnd.motion_pending = FALSE;
++    generation = ++dnd.generation;
++    pthread_mutex_unlock(&dnd.mutex);
++
++    dnd_offer_destroy(old);
++    TRACE("hwnd=%p serial=%u offer=%p\n", hwnd, serial, wl_data_offer);
++    if (wl_data_offer) dnd_post(hwnd, DND_ENTER, generation);
++}
++
++static void dnd_device_leave(void *data, struct wl_data_device *wl_data_device)
++{
++    HWND hwnd;
++    UINT generation;
++
++    pthread_mutex_lock(&dnd.mutex);
++    hwnd = dnd.hwnd;
++    generation = dnd.generation;
++    if (!dnd.dropped) dnd.left = TRUE;
++    pthread_mutex_unlock(&dnd.mutex);
++    TRACE("hwnd=%p\n", hwnd);
++    dnd_post(hwnd, DND_LEAVE, generation);
++}
++
++static void dnd_device_motion(void *data, struct wl_data_device *wl_data_device, uint32_t time,
++                              wl_fixed_t x, wl_fixed_t y)
++{
++    HWND hwnd = NULL;
++    UINT generation;
++
++    pthread_mutex_lock(&dnd.mutex);
++    dnd.x = x;
++    dnd.y = y;
++    generation = dnd.generation;
++    if (!dnd.motion_pending)   /* one pending motion message at a time: the latest position is used */
++    {
++        dnd.motion_pending = TRUE;
++        hwnd = dnd.hwnd;
++    }
++    pthread_mutex_unlock(&dnd.mutex);
++    dnd_post(hwnd, DND_MOTION, generation);
++}
++
++static void dnd_device_drop(void *data, struct wl_data_device *wl_data_device)
++{
++    HWND hwnd;
++    UINT generation;
++
++    pthread_mutex_lock(&dnd.mutex);
++    hwnd = dnd.hwnd;
++    generation = dnd.generation;
++    pthread_mutex_unlock(&dnd.mutex);
++    TRACE("hwnd=%p\n", hwnd);
++    dnd_post(hwnd, DND_DROP, generation);
++}
++
++static void dnd_device_selection(void *data, struct wl_data_device *wl_data_device,
++                                 struct wl_data_offer *wl_data_offer)
++{
++    /* the clipboard is handled by the clipboard data device */
++    if (wl_data_offer) dnd_offer_destroy(wl_data_offer_get_user_data(wl_data_offer));
++}
++
++static const struct wl_data_device_listener dnd_device_listener =
++{
++    dnd_device_data_offer,
++    dnd_device_enter,
++    dnd_device_leave,
++    dnd_device_motion,
++    dnd_device_drop,
++    dnd_device_selection,
++};
++
++void wayland_dnd_init(void)
++{
++    struct wl_seat *seat;
++
++    pthread_mutex_lock(&process_wayland.seat.mutex);
++    seat = process_wayland.seat.wl_seat;
++    pthread_mutex_unlock(&process_wayland.seat.mutex);
++    if (!seat || !process_wayland.wl_data_device_manager) return;
++
++    pthread_mutex_lock(&dnd.mutex);
++    if (dnd.wl_data_device && dnd.wl_seat != seat)
++    {
++        wl_data_device_release(dnd.wl_data_device);
++        dnd.wl_data_device = NULL;
++    }
++    if (!dnd.wl_data_device &&
++        (dnd.wl_data_device = wl_data_device_manager_get_data_device(process_wayland.wl_data_device_manager, seat)))
++    {
++        dnd.wl_seat = seat;
++        wl_data_device_add_listener(dnd.wl_data_device, &dnd_device_listener, NULL);
++        TRACE("drag and drop data device %p\n", dnd.wl_data_device);
++    }
++    pthread_mutex_unlock(&dnd.mutex);
++}
++
++static BOOL dnd_offer_has_type(struct dnd_offer *offer, const char *type)
++{
++    char **p;
++    wl_array_for_each(p, &offer->types) if (*p && !strcmp(*p, type)) return TRUE;
++    return FALSE;
++}
++
++/* reads until EOF, at most timeout_ms between chunks (a source that never answers must not hang the window) */
++static void *dnd_read_all(int fd, size_t *size_out, int timeout_ms)
++{
++    size_t size = 0, cap = 4096;
++    char *buf = malloc(cap), *tmp;
++    struct pollfd pfd = {.fd = fd, .events = POLLIN};
++    ssize_t n;
++
++    if (!buf) return NULL;
++    for (;;)
++    {
++        if (poll(&pfd, 1, timeout_ms) <= 0) { WARN("timeout reading drag data\n"); free(buf); return NULL; }
++        if (size + 4096 > cap)
++        {
++            if (!(tmp = realloc(buf, cap * 2))) { free(buf); return NULL; }
++            buf = tmp;
++            cap *= 2;
++        }
++        n = read(fd, buf + size, cap - size);
++        if (n == 0) break;
++        if (n < 0) { if (errno == EINTR || errno == EAGAIN) continue; free(buf); return NULL; }
++        size += n;
++    }
++    *size_out = size;
++    return buf;
++}
++
++static WCHAR *dnd_uri_to_dos(const char *uri)
++{
++    const char *s;
++    char *path, *q;
++    WCHAR *dos = NULL;
++
++    if (strncmp(uri, "file://", 7)) return NULL;
++    s = uri + 7;
++    if (*s != '/')   /* file://host/path: only local files */
++    {
++        if (strncmp(s, "localhost/", 10)) return NULL;
++        s += 9;
++    }
++    if (!(path = malloc(strlen(s) + 1))) return NULL;
++    for (q = path; *s; s++)
++    {
++        if (s[0] == '%' && isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2]))
++        {
++            char hex[3] = {s[1], s[2], 0};
++            *q++ = strtol(hex, NULL, 16);
++            s += 2;
++        }
++        else *q++ = *s;
++    }
++    *q = 0;
++    ntdll_get_dos_file_name(path, &dos, FILE_OPEN);
++    free(path);
++    return dos;
++}
++
++/* text/uri-list -> DROPFILES (wide, double-NUL terminated), the CF_HDROP format */
++static void *dnd_uri_list_to_drop_files(const char *data, size_t size, size_t *ret_size)
++{
++    const char *p = data, *end = data + size, *eol;
++    WCHAR *paths = NULL, *tmp, *dos;
++    size_t len = 0, cap = 0, n;
++    struct drop_files *drop;
++    char *line;
++
++    while (p < end)
++    {
++        eol = memchr(p, '\n', end - p);
++        n = (eol ? eol : end) - p;
++        if (n && p[n - 1] == '\r') n--;
++        if (n && *p != '#' && (line = malloc(n + 1)))
++        {
++            memcpy(line, p, n);
++            line[n] = 0;
++            dos = dnd_uri_to_dos(line);
++            TRACE("%s -> %s\n", debugstr_a(line), debugstr_w(dos));
++            free(line);
++            if (dos)
++            {
++                size_t l = wcslen(dos) + 1;
++                if (len + l + 1 > cap)
++                {
++                    cap = (len + l + 1) * 2;
++                    if (!(tmp = realloc(paths, cap * sizeof(WCHAR)))) { free(dos); break; }
++                    paths = tmp;
++                }
++                memcpy(paths + len, dos, l * sizeof(WCHAR));
++                len += l;
++                free(dos);
++            }
++        }
++        p = eol ? eol + 1 : end;
++    }
++    if (!len) { free(paths); return NULL; }
++    paths[len++] = 0;
++
++    *ret_size = sizeof(*drop) + len * sizeof(WCHAR);
++    if ((drop = malloc(*ret_size)))
++    {
++        drop->pFiles = sizeof(*drop);
++        drop->pt.x = drop->pt.y = 0;
++        drop->fNC = FALSE;
++        drop->fWide = TRUE;
++        memcpy(drop + 1, paths, len * sizeof(WCHAR));
++    }
++    free(paths);
++    return drop;
++}
++
++static POINT dnd_point_to_screen(HWND hwnd, wl_fixed_t x, wl_fixed_t y)
++{
++    POINT pt = {wl_fixed_to_double(x), wl_fixed_to_double(y)};
++    struct wayland_win_data *data;
++
++    if (!(data = wayland_win_data_get(hwnd))) return pt;
++    if (data->wayland_surface)
++    {
++        RECT *rect = &data->wayland_surface->window.rect;
++        pt = map_point_from_surface(data->wayland_surface, pt);
++        pt.x += rect->left;
++        pt.y += rect->top;
++    }
++    wayland_win_data_release(data);
++    return pt;
++}
++
++static DWORD dnd_actions_to_effect(uint32_t actions)
++{
++    DWORD effect = 0;
++    if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) effect |= DROPEFFECT_COPY;
++    if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) effect |= DROPEFFECT_MOVE;
++    if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK) effect |= DROPEFFECT_COPY | DROPEFFECT_MOVE;
++    return effect ? effect : DROPEFFECT_COPY;   /* version 2 sources announce no actions */
++}
++
++static uint32_t dnd_effect_to_action(DWORD effect)
++{
++    if (effect & DROPEFFECT_COPY) return WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
++    if (effect & DROPEFFECT_MOVE) return WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
++    return WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
++}
++
++/* answer the compositor for the current drag (mutex held) */
++static void dnd_answer(DWORD effect)
++{
++    struct wl_data_offer *offer = dnd.offer->wl_data_offer;
++    uint32_t action = effect ? dnd_effect_to_action(effect) : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
++
++    wl_data_offer_accept(offer, dnd.serial, action ? dnd.mime_type : NULL);
++    if (wl_data_offer_get_version(offer) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
++        wl_data_offer_set_actions(offer, action, action);
++}
++
++static void dnd_handle_enter(HWND hwnd, UINT generation)
++{
++    struct format_entry *entries;
++    size_t size = 0, data_size = 0, entry_size;
++    void *data = NULL, *converted = NULL;
++    const char *mime = NULL;
++    UINT format = 0;
++    int pipefd[2] = {-1, -1};
++
++    pthread_mutex_lock(&dnd.mutex);
++    /* skip a drag that already left: the source may not answer a receive any more (no wait on the pipe) */
++    if (generation != dnd.generation || !dnd.offer || dnd.left)
++    {
++        pthread_mutex_unlock(&dnd.mutex);
++        return;
++    }
++    if (dnd_offer_has_type(dnd.offer, "text/uri-list")) { mime = "text/uri-list"; format = CF_HDROP; }
++    else if (dnd_offer_has_type(dnd.offer, "text/plain;charset=utf-8")) { mime = "text/plain;charset=utf-8"; format = CF_UNICODETEXT; }
++    dnd.mime_type = mime;
++    if (mime && pipe(pipefd) == 0)
++    {
++        fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
++        fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
++        dnd_answer(DROPEFFECT_COPY);
++        wl_data_offer_receive(dnd.offer->wl_data_offer, mime, pipefd[1]);
++        close(pipefd[1]);
++    }
++    else dnd_answer(DROPEFFECT_NONE);
++    pthread_mutex_unlock(&dnd.mutex);
++    wl_display_flush(process_wayland.wl_display);
++
++    TRACE("hwnd=%p mime=%s\n", hwnd, debugstr_a(mime));
++    if (pipefd[0] < 0) return;
++    data = dnd_read_all(pipefd[0], &data_size, 2000);
++    close(pipefd[0]);
++    if (!data) return;
++
++    if (format == CF_HDROP) converted = dnd_uri_list_to_drop_files(data, data_size, &size);
++    else converted = import_unicode_text(data, data_size, &size);
++    if (converted != data) free(data);
++    if (!converted) return;
++
++    entry_size = (FIELD_OFFSET(struct format_entry, data[size]) + 7) & ~7;
++    if ((entries = calloc(1, entry_size)))
++    {
++        entries->format = format;
++        entries->size = size;
++        memcpy(entries->data, converted, size);
++        NtUserMessageCall(0, WINE_DRAG_DROP_ENTER, entry_size, (LPARAM)entries, NULL, NtUserDragDropCall, FALSE);
++        free(entries);
++
++        pthread_mutex_lock(&dnd.mutex);
++        if (generation == dnd.generation) dnd.entered = TRUE;
++        pthread_mutex_unlock(&dnd.mutex);
++    }
++    free(converted);
++}
++
++static void dnd_handle_motion(HWND hwnd, UINT generation)
++{
++    wl_fixed_t x, y;
++    DWORD effect, allowed;
++    POINT pt;
++
++    pthread_mutex_lock(&dnd.mutex);
++    dnd.motion_pending = FALSE;
++    if (generation != dnd.generation || !dnd.entered || dnd.dropped || !dnd.offer)
++    {
++        pthread_mutex_unlock(&dnd.mutex);
++        return;
++    }
++    x = dnd.x;
++    y = dnd.y;
++    allowed = dnd_actions_to_effect(dnd.offer->source_actions);
++    pthread_mutex_unlock(&dnd.mutex);
++
++    pt = dnd_point_to_screen(hwnd, x, y);
++    effect = NtUserMessageCall(hwnd, WINE_DRAG_DROP_DRAG, MAKELONG(pt.x, pt.y), allowed, NULL,
++                               NtUserDragDropCall, FALSE);
++    TRACE("hwnd=%p %d,%d allowed %#x -> effect %#x\n", hwnd, (int)pt.x, (int)pt.y, (UINT)allowed, (UINT)effect);
++
++    pthread_mutex_lock(&dnd.mutex);
++    if (generation == dnd.generation && dnd.offer && !dnd.dropped) dnd_answer(effect & allowed);
++    pthread_mutex_unlock(&dnd.mutex);
++    wl_display_flush(process_wayland.wl_display);
++}
++
++static void dnd_handle_drop(HWND hwnd, UINT generation)
++{
++    struct dnd_offer *offer;
++    DWORD effect = DROPEFFECT_NONE;
++    BOOL entered;
++
++    pthread_mutex_lock(&dnd.mutex);
++    if (generation != dnd.generation || !dnd.offer)
++    {
++        pthread_mutex_unlock(&dnd.mutex);
++        return;
++    }
++    dnd.dropped = TRUE;
++    entered = dnd.entered;
++    pthread_mutex_unlock(&dnd.mutex);
++
++    if (entered)
++        effect = NtUserMessageCall(hwnd, WINE_DRAG_DROP_DROP, 0, 0, NULL, NtUserDragDropCall, FALSE);
++    TRACE("hwnd=%p effect %#x\n", hwnd, (UINT)effect);
++
++    pthread_mutex_lock(&dnd.mutex);
++    offer = generation == dnd.generation ? dnd.offer : NULL;
++    if (offer)
++    {
++        dnd.offer = NULL;
++        dnd.entered = FALSE;
++        if (effect && dnd.mime_type &&
++            wl_data_offer_get_version(offer->wl_data_offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
++            wl_data_offer_finish(offer->wl_data_offer);
++    }
++    pthread_mutex_unlock(&dnd.mutex);
++    dnd_offer_destroy(offer);
++    wl_display_flush(process_wayland.wl_display);
++}
++
++static void dnd_handle_leave(HWND hwnd, UINT generation)
++{
++    struct dnd_offer *offer = NULL;
++    BOOL entered = FALSE;
++
++    pthread_mutex_lock(&dnd.mutex);
++    if (generation == dnd.generation && !dnd.dropped)   /* after a drop, the drop handler cleans up */
++    {
++        offer = dnd.offer;
++        entered = dnd.entered;
++        dnd.offer = NULL;
++        dnd.entered = FALSE;
++    }
++    pthread_mutex_unlock(&dnd.mutex);
++    dnd_offer_destroy(offer);
++    if (entered) NtUserMessageCall(0, WINE_DRAG_DROP_LEAVE, 0, 0, NULL, NtUserDragDropCall, FALSE);
++}
++
++void wayland_dnd_message(HWND hwnd, WPARAM what, LPARAM generation)
++{
++    switch (what)
++    {
++    case DND_ENTER: dnd_handle_enter(hwnd, generation); break;
++    case DND_MOTION: dnd_handle_motion(hwnd, generation); break;
++    case DND_DROP: dnd_handle_drop(hwnd, generation); break;
++    case DND_LEAVE: dnd_handle_leave(hwnd, generation); break;
++    }
++}
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 44c7f9b9..9751b98a 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -71,6 +71,7 @@ enum wayland_window_message
+     WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
++    WM_WAYLAND_DND,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -461,6 +462,8 @@ void wayland_text_input_deinit(void);
+  */
+ 
+ void wayland_data_device_init(void);
++void wayland_dnd_init(void);
++void wayland_dnd_message(HWND hwnd, WPARAM wparam, LPARAM lparam);
+ 
+ /**********************************************************************
+  *          Helpers
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index fccd9c62..fac8e4a1 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -751,6 +751,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_SET_FOREGROUND:
+         NtUserSetForegroundWindowInternal(hwnd);
+         return 0;
++    case WM_WAYLAND_DND:
++        wayland_dnd_message(hwnd, wp, lp);
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;
+-- 
+2.56.1
+
