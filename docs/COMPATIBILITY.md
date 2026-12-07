@@ -35,7 +35,7 @@ H.264/HEVC) work through nvidia-libs.
 | Linux kernel 5.16+ | Wine 11 (futex2, `/dev/ntsync` optional on 6.14+) | |
 | glibc | Wine and the GPU drivers | musl distributions (Alpine, Void-musl) are not supported by Wine's build |
 | Vulkan 1.3 driver | DXVK 3 and vkd3d-proton 3 need Vulkan 1.3 | see GPUs below |
-| X11 or XWayland | the patches target Wine's X11 driver | Wine's own Wayland driver is not used |
+| X11 or XWayland | the patches target Wine's X11 driver | Wine's own Wayland driver is opt-in and experimental since 0.6.9 (no pen tablets there) |
 | GStreamer 1.x + plugins-good | video import/playback through Media Foundation | |
 | ~25 GB disk | Wine build + prefix + Adobe apps | |
 | 16 GB RAM (32 GB recommended) | Adobe's own recommendation | |
@@ -121,10 +121,19 @@ use the same packages, but were not tested separately.
 | GNOME 46+ (Wayland/XWayland or X11) | untested |
 | Xfce, Cinnamon, MATE (X11) | untested, expected to work |
 | Hyprland, Sway, niri (XWayland) | untested; tiling layouts may fight Adobe's floating panels |
+| Native Wayland driver (opt-in, 0.6.9) | experimental: tested on Hyprland by a contributor (#88) and on KDE Plasma 6 |
 
 Wine windows are created without window-manager decorations (Adobe apps draw their own
 title bars). HiDPI: the reference machine runs at 100 % scale; fractional scaling under
 XWayland is untested.
+
+**Native Wayland mode (experimental, opt-in since 0.6.9).** By default Wine runs through XWayland. To try
+Wine's own Wayland driver, close all LinDobe apps, then run
+`adobewine run reg add "HKCU\Software\Wine\Drivers" /v Graphics /d wayland /f`
+(Flatpak: `flatpak run --command=adobewine io.github.le_birnes.AdobeWine run reg add ...`). To go back, run the
+same command with `/d x11`. Known limits: pen tablets don't draw (no tablet input in the Wayland driver; WinTab
+needs X11), Illustrator's AI Assistant panel stays empty, Acrobat's first-run tour bubble is invisible (Esc closes
+it), and a floating Photoshop panel can't be dragged by its title bar.
 
 ## Adobe app versions
 
