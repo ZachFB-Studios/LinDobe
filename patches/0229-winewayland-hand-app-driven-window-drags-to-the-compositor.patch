@@ -1,0 +1,207 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Hand app-driven window drags to the compositor.
+
+Apps that drag their own window (Photoshop's floating panels, dragged by their tab bar) move it with
+SetWindowPos while the left button is held, and never send SC_MOVE. A toplevel has no position on Wayland: the
+compositor kept it in place, the pointer stayed on the same surface point, its screen position (surface point
++ moved window rect) jumped by the move, and the app moved the window again. The first such move of a
+managed toplevel during a left-button press on it now starts xdg_toplevel_move with that press, like SC_MOVE.
+The compositor keeps the button release, so the app gets a left-button-up once the pointer is back (enter or
+motion after the move's leave, or the next button press). Moves from compositor configures are not counted.
+---
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0c190a9a..a8104f88 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -122,6 +122,31 @@ static HWND wayland_pointer_get_focused_hwnd(void)
+     return hwnd;
+ }
+ 
++/* An app-driven move handed to the compositor (see WAYLAND_WindowPosChanged) ended: the compositor kept the button
++ * release, so the app's own drag loop still waits for it. Send it once the pointer is back with us. */
++static void pointer_end_app_move(BOOL any_event)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    INPUT input = {0};
++    HWND hwnd = NULL;
++
++    pthread_mutex_lock(&pointer->mutex);
++    if (pointer->app_move_hwnd && (any_event || pointer->app_move_left))
++    {
++        hwnd = pointer->app_move_hwnd;
++        pointer->app_move_hwnd = NULL;
++        pointer->app_move_left = FALSE;
++        pointer->left_down = FALSE;
++    }
++    pthread_mutex_unlock(&pointer->mutex);
++    if (!hwnd) return;
++
++    TRACE("app move of %p ended, sending button up\n", hwnd);
++    input.type = INPUT_MOUSE;
++    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++}
++
+ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+ {
+     INPUT input = {0};
+@@ -163,6 +188,7 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+           screen.x, screen.y);
+ 
+     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++    pointer_end_app_move(FALSE);
+ }
+ 
+ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
+@@ -223,6 +249,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
++    if (pointer->app_move_hwnd) pointer->app_move_left = TRUE;
+     pthread_mutex_unlock(&pointer->mutex);
+ }
+ 
+@@ -260,9 +287,16 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+ 
+     if (state == WL_POINTER_BUTTON_STATE_RELEASED) input.mi.dwFlags <<= 1;
+ 
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED) pointer_end_app_move(TRUE);
++
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
+                              serial : 0;
++    if (button == BTN_LEFT)
++    {
++        pointer->left_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
++        if (!pointer->left_down) pointer->app_move_hwnd = NULL;  /* released with us: the app gets it below */
++    }
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 9751b98a..be898f48 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -119,6 +119,10 @@ struct wayland_pointer
+     BOOL pending_warp;
+     uint32_t enter_serial;
+     uint32_t button_serial;
++    BOOL left_down;            /* left button held on one of our surfaces */
++    uint32_t app_move_serial;  /* button serial an app-driven move was handed to the compositor with */
++    HWND app_move_hwnd;        /* that window, until the move ends and it gets its button-up */
++    BOOL app_move_left;        /* the compositor took the pointer (leave) during that move */
+     struct wayland_cursor cursor;
+     double accum_x;
+     double accum_y;
+@@ -421,6 +425,7 @@ struct wayland_win_data
+     BOOL resizeable;
+     BOOL managed;
+     BOOL layered_attribs_set;
++    BOOL in_configure;  /* the driver applies a compositor configure (not an app move) */
+ };
+ 
+ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 902c0592..6cf40c5d 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -477,6 +477,44 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
++/* An app that drags its own window (Photoshop's floating panels, dragged by their tab bar) moves it with
++ * SetWindowPos while the left button is held. A toplevel has no position on Wayland: the compositor kept it in
++ * place, the pointer stayed on the same surface point, so its screen position (surface point + the moved window
++ * rect) jumped by the move and the app moved the window again. Hand such a move to the compositor instead, once
++ * per button press, like SC_MOVE. Called with the window's win_data locked. */
++static void start_app_move(struct wayland_win_data *data, HWND hwnd, const RECT *old_rect, const RECT *new_rect,
++                           UINT swp_flags, HWND focused, uint32_t button_serial)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    struct wayland_surface *surface = data->wayland_surface;
++    struct wl_seat *wl_seat;
++
++    if (!button_serial || (swp_flags & SWP_NOMOVE) || data->in_configure || !data->managed) return;
++    if (!surface || !wayland_surface_is_toplevel(surface) || !surface->xdg_toplevel) return;
++    if (old_rect->left == new_rect->left && old_rect->top == new_rect->top) return;
++    if (old_rect->right - old_rect->left != new_rect->right - new_rect->left ||
++        old_rect->bottom - old_rect->top != new_rect->bottom - new_rect->top) return;
++    if (!focused || NtUserGetAncestor(focused, GA_ROOT) != hwnd) return;
++
++    pthread_mutex_lock(&pointer->mutex);
++    if (pointer->app_move_serial == button_serial || pointer->button_serial != button_serial || !pointer->left_down)
++    {
++        pthread_mutex_unlock(&pointer->mutex);
++        return;
++    }
++    pointer->app_move_serial = button_serial;
++    pointer->app_move_hwnd = hwnd;
++    pointer->app_move_left = FALSE;
++    pthread_mutex_unlock(&pointer->mutex);
++
++    TRACE("hwnd %p moves itself with the button held: compositor move\n", hwnd);
++    pthread_mutex_lock(&process_wayland.seat.mutex);
++    if ((wl_seat = process_wayland.seat.wl_seat))
++        xdg_toplevel_move(surface->xdg_toplevel, wl_seat, button_serial);
++    pthread_mutex_unlock(&process_wayland.seat.mutex);
++    wl_display_flush(process_wayland.wl_display);
++}
++
+ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                               const struct window_rects *new_rects, struct window_surface *surface)
+ {
+@@ -484,6 +522,10 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_surface *owner_surface;
+     struct wayland_win_data *data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    uint32_t button_serial;
++    RECT old_rect;
++    HWND focused;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
+@@ -492,10 +534,16 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+      * acquire the lock itself internally. */
+     if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface) owner = owner_hint;
+ 
++    pthread_mutex_lock(&pointer->mutex);
++    focused = pointer->focused_hwnd;
++    button_serial = pointer->left_down ? pointer->button_serial : 0;
++    pthread_mutex_unlock(&pointer->mutex);
++
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+ 
++    old_rect = data->rects.window;
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
+@@ -514,6 +562,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         wayland_win_data_update_wayland_state(data);
+     }
+ 
++    start_app_move(data, hwnd, &old_rect, &new_rects->window, swp_flags, focused, button_serial);
++
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
+ 
+@@ -742,7 +792,17 @@ static void wayland_configure_window(HWND hwnd)
+         flags |= SWP_NOSENDCHANGING;
+     }
+ 
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        data->in_configure = TRUE;
++        wayland_win_data_release(data);
++    }
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        data->in_configure = FALSE;
++        wayland_win_data_release(data);
++    }
+ 
+     /* A resize from the compositor: repaint the whole window tree once. Child windows that present through
+      * a swap chain (After Effects' timeline and side panels) are laid out for the new size but not always

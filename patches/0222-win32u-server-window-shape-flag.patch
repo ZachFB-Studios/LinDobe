@@ -1,0 +1,118 @@
+From: ZachFB-Studios
+Subject: [PATCH] win32u/server: Skip the window shape request when no shape is set.
+
+create_window_surface and update_surface_region asked the server for the window's SetWindowRgn shape two or three
+times per SetWindowPos, and almost no window has one. The server now keeps a has_win_region flag in the window's
+shared memory, and the request is skipped while it is clear. GetWindowRgn still asks the server. Protocol 971 -> 972.
+
+Checked: window shapes through moves, resizes, removal, empty and hidden windows and children are the same as before;
+get_window_region 236 -> 144 in the test.
+---
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 8d5eb95f..64fdbf65 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2546,6 +2546,27 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
+     return status;
+ }
+ 
++/* NEUTRON shape flag: each SetWindowPos of a window with a surface asked the server for its SetWindowRgn shape
++ * two or three times (create_window_surface, update_surface_region), and almost no window has one. The server
++ * now keeps a has_win_region flag in the window's shared memory; with no shape the request is skipped. The
++ * public GetWindowRgn path still asks the server. */
++static NTSTATUS get_window_shape( HWND hwnd, HRGN *shape, RECT *visible )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const window_shm_t *window_shm;
++    BOOL has_region = TRUE;
++    NTSTATUS status;
++
++    while ((status = get_shared_window( hwnd, &lock, &window_shm )) == STATUS_PENDING)
++        has_region = window_shm->has_win_region;
++    if (!status && !has_region)
++    {
++        *shape = 0;
++        return STATUS_SUCCESS;
++    }
++    return get_window_region( hwnd, FALSE, shape, visible );
++}
++
+ /***********************************************************************
+  *           update_surface_region
+  */
+@@ -2558,7 +2579,7 @@ static void update_surface_region( HWND hwnd )
+     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
+     if (!win->surface) goto done;
+ 
+-    if (get_window_region( hwnd, FALSE, &shape, &visible )) goto done;
++    if (get_window_shape( hwnd, &shape, &visible )) goto done;
+     if (shape)
+     {
+         region = NtGdiCreateRectRgn( 0, 0, visible.right - visible.left, visible.bottom - visible.top );
+@@ -2818,7 +2839,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+     if (is_child) get_win_monitor_dpi( parent, &raw_dpi );
+     else monitor_dpi_from_rect( rects->window, get_thread_dpi(), &raw_dpi );
+ 
+-    if (get_window_region( hwnd, FALSE, &shape, &dummy )) shaped = FALSE;
++    if (get_window_shape( hwnd, &shape, &dummy )) shaped = FALSE;
+     else if ((shaped = !!shape)) NtGdiDeleteObjectApp( shape );
+ 
+     if (!get_present_rect( hwnd, &rects->visible, get_thread_dpi() )) rects->visible = rects->window;
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index e351b015..6984b0cf 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1085,6 +1085,8 @@ typedef volatile struct
+     data_size_t          extra_size;
+     struct window_info   info;
+     unsigned __int64     props_serial;
++    unsigned int         has_win_region;
++    int                  __pad2;
+     char                 extra[];
+ } window_shm_t;
+ 
+@@ -7259,6 +7261,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 971
++#define SERVER_PROTOCOL_VERSION 972
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 478f1dd7..82964dcc 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1101,6 +1101,8 @@ typedef volatile struct
+     data_size_t          extra_size;       /* size of the extra info */
+     struct window_info   info;             /* window info (GWLP_*) */
+     unsigned __int64     props_serial;     /* changes whenever a window property is set or removed */
++    unsigned int         has_win_region;   /* NEUTRON: a SetWindowRgn shape is set */
++    int                  __pad2;
+     char                 extra[];          /* extra bytes storage */
+ } window_shm_t;
+ 
+diff --git a/server/window.c b/server/window.c
+index 5a6b1299..029d1496 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -731,6 +731,7 @@ static struct window *create_window( struct window *parent, struct window *owner
+         shared->info.wndproc    = get_class_wndproc( win->class, &ansi );
+         shared->ansi            = ansi;
+         shared->props_serial    = next_props_serial();
++        shared->has_win_region  = 0;
+     }
+     SHARED_WRITE_END;
+ 
+@@ -2177,6 +2178,11 @@ static void set_window_region( struct window *win, struct region *region, int re
+ 
+     if (win->win_region) free_region( win->win_region );
+     win->win_region = region;
++    SHARED_WRITE_BEGIN( win->shared, window_shm_t )
++    {
++        shared->has_win_region = !!region;
++    }
++    SHARED_WRITE_END;
+ 
+     /* expose anything revealed by the change */
+     if (old_vis_rgn && ((exposed_rgn = expose_window( win, &win->window_rect, old_vis_rgn, 0 ))))

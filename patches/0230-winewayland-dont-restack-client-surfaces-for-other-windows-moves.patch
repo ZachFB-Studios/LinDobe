@@ -1,0 +1,46 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Don't restack client surfaces for other windows' moves.
+
+wayland_surface_reconfigure_client restacked whenever the toplevel's GDI overlays were dirty. Any child window
+move marks them dirty, and win32u updates the client surface after each move, so every move walked the whole
+window tree (~9 ms in Photoshop). Photoshop's first text layer selection builds the Properties panel (158
+windows, 926 moves): 8.8 s, now 0.43 s (X11: 0.40 s). The client surface is restacked for its own changes
+only (new or unhidden subsurface, its rect moved); the overlays are still rebuilt at the next present or flush.
+---
+ dlls/winewayland.drv/wayland_surface.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 7bf58dda..dc0c3a3f 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1083,6 +1083,7 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+                                                const RECT *client_rect)
+ {
+     RECT rect = client_rect ? *client_rect : client->rect;
++    BOOL moved = FALSE;
+ 
+     /* The offset of the client area origin relatively to the window origin. */
+     rect = map_rect_to_surface(surface, rect);
+@@ -1094,12 +1095,17 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+     {
+         client->rect = *client_rect;
+         surface->overlays_dirty = TRUE;
++        moved = TRUE;
+     }
+ 
++    /* Restack only for this client surface's own changes. Overlays dirtied by other child windows moving
++     * (wayland_surface_invalidate_overlays) are rebuilt at the toplevel's next present or flush: win32u
++     * updates the client surface after every child move, and a restack here walked the whole window tree
++     * each time (Photoshop building its Properties panel: 900 walks, 8-9 s). */
+     if (client->wl_subsurface)
+     {
+         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
+-        if (client->needs_restack || surface->overlays_dirty) wayland_surface_restack_clients(surface);
++        if (client->needs_restack || moved) wayland_surface_restack_clients(surface);
+     }
+ 
+     if (rect.left != rect.right && rect.top != rect.bottom)
+-- 
+2.56.1
+

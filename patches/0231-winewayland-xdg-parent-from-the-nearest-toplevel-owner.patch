@@ -1,0 +1,27 @@
+From: le-birnes
+Subject: [PATCH] winewayland: An owned toplevel's xdg parent is its nearest toplevel owner.
+
+Photoshop's floating panel (OWL.FrameDrawer, a toplevel since 0228) is owned by its drop shadow (OWL.ShadowView),
+which has no child windows and stays a subsurface; the shadow is owned by the main window. 0216 looked only at the
+direct owner, found no xdg_toplevel there and gave the panel no parent, so KWin stacked it under the main window as
+soon as the main window was clicked (the panel looked closed; F8 closed it, a second F8 brought it back). The
+parent is now the nearest owner up the chain that is a toplevel.
+---
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -183,9 +183,13 @@
+     HWND owner;
+ 
+ 
+-    if ((owner = NtUserGetWindowRelative(hwnd, GW_OWNER)) && owner != hwnd &&
+-        (owner_data = wayland_win_data_get(owner)))
++    /* The nearest owner that is a toplevel: Photoshop's floating panel (0228) is owned by its drop shadow, which
++     * stays a subsurface of the main window; without a parent KWin stacked the panel under the main window as
++     * soon as that was clicked. */
++    for (owner = NtUserGetWindowRelative(hwnd, GW_OWNER); owner && owner != hwnd && !parent;
++         owner = NtUserGetWindowRelative(owner, GW_OWNER))
+     {
++        if (!(owner_data = wayland_win_data_get(owner))) continue;
+         if (owner_data->wayland_surface && owner_data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
+             parent = owner_data->wayland_surface->xdg_toplevel;
+         wayland_win_data_release(owner_data);

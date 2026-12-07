@@ -1,0 +1,321 @@
+From: ZachFB-Studios
+Subject: [PATCH] ntdll: Cache directory listings for case-insensitive lookups.
+
+A case-insensitive miss re-reads the whole directory, thousands of times per Adobe launch, and over FUSE each
+read is many daemon round trips. A listing is now kept while the directory's device, inode and mtime match, this
+process created, renamed or linked nothing since, the listing is under 3 s old, and the directory was unmodified for
+3 s before it was read (FAT/exFAT and some network shares have coarse timestamps). A name found in the cache is
+checked with fstatat before it is returned.
+
+Known limit: a file another process creates in a long-unchanged directory, on a file system whose directory mtime
+doesn't change (mergerfs with several branches), can stay invisible to a case-insensitive lookup for up to 3 s.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index ea1f6abc..d94e391b 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2775,6 +2775,265 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+  * The file found is appended to unix_name at pos.
+  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
+  */
++/* NEUTRON dir name cache: a name whose exact case doesn't exist makes find_file_in_dir read the whole directory and
++ * compare every entry case-insensitively. Apps that probe for missing files (Adobe: thousands of icon/plugin names)
++ * re-read the same directories over and over; on FUSE (mergerfs) each read is many daemon round trips. After a full
++ * read, the directory's names are kept and later lookups in it are answered from them while all of these hold:
++ *  - same device, inode and mtime of the directory,
++ *  - no file was created, renamed or linked by this process since (any such call drops every cached directory),
++ *  - the listing is under 3 seconds old (covers other processes on file systems whose directory mtime doesn't
++ *    change for every new entry, such as mergerfs with several branches),
++ *  - the directory was last modified over 3 seconds before it was read: a directory that just changed is never
++ *    cached, so file systems with coarse timestamps (FAT/exFAT: 2 s, some network shares) can't hide a file
++ *    created within the same timestamp tick.
++ * A name found in the cache is checked with fstatat before it is returned; if it is gone the directory is re-read. */
++#ifdef HAVE_STRUCT_STAT_ST_MTIM
++#define DIRCACHE_DIRS    32
++#define DIRCACHE_TTL_MS  3000
++#define DIRCACHE_SETTLED 3     /* seconds a directory must be unmodified before its listing is kept */
++#define DIRCACHE_MAX     65536
++
++struct dircache_name
++{
++    UINT   hash;            /* hash of the upper-cased long name */
++    int    wlen;
++    WCHAR *wname;
++    char  *uname;
++    BOOL   has_short;
++    WCHAR  short_name[12];
++    int    short_len;
++};
++
++struct dircache_dir
++{
++    BOOL     used;
++    dev_t    dev;
++    ino_t    ino;
++    struct timespec mtime;
++    ULONG64  stamp;         /* monotonic ms */
++    unsigned int gen;
++    unsigned int count;
++    struct dircache_name *names;
++};
++
++static struct dircache_dir dircache[DIRCACHE_DIRS];
++static unsigned int dircache_gen = 1, dircache_next;
++static pthread_mutex_t dircache_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++/* called after this process may have added a name to some directory */
++static void dircache_invalidate(void)
++{
++    pthread_mutex_lock( &dircache_mutex );
++    if (!++dircache_gen) dircache_gen = 1;
++    pthread_mutex_unlock( &dircache_mutex );
++}
++
++static ULONG64 dircache_now(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return (ULONG64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static UINT dircache_hash( const WCHAR *str, int len )
++{
++    UINT h = 2166136261u;
++    while (len--) h = (h ^ ntdll_towupper( *str++ )) * 16777619u;
++    return h;
++}
++
++static void dircache_free_dir( struct dircache_dir *d )
++{
++    unsigned int i;
++    for (i = 0; i < d->count; i++)
++    {
++        free( d->names[i].wname );
++        free( d->names[i].uname );
++    }
++    free( d->names );
++    memset( d, 0, sizeof(*d) );
++}
++
++static struct dircache_dir *dircache_find( const struct stat *st, ULONG64 now )
++{
++    unsigned int i;
++    for (i = 0; i < DIRCACHE_DIRS; i++)
++    {
++        struct dircache_dir *d = &dircache[i];
++        if (!d->used || d->dev != st->st_dev || d->ino != st->st_ino) continue;
++        if (d->gen != dircache_gen || now - d->stamp >= DIRCACHE_TTL_MS ||
++            d->mtime.tv_sec != st->st_mtim.tv_sec || d->mtime.tv_nsec != st->st_mtim.tv_nsec)
++        {
++            dircache_free_dir( d );
++            return NULL;
++        }
++        return d;
++    }
++    return NULL;
++}
++
++/* search a cached listing like the readdir loop in find_file_in_dir does; returns the entry or NULL */
++static const struct dircache_name *dircache_search( const struct dircache_dir *d, const WCHAR *name, int length,
++                                                    BOOLEAN is_name_8_dot_3 )
++{
++    UINT hash = dircache_hash( name, length );
++    unsigned int i;
++
++    for (i = 0; i < d->count; i++)
++    {
++        const struct dircache_name *n = &d->names[i];
++        if (n->hash == hash && n->wlen == length && !wcsnicmp( n->wname, name, length )) return n;
++        if (is_name_8_dot_3 && n->has_short && n->short_len == length && !wcsnicmp( n->short_name, name, length ))
++            return n;
++    }
++    return NULL;
++}
++
++/* is the directory unmodified for long enough that a listing of it can be trusted? */
++static BOOL dircache_settled( const struct stat *st )
++{
++    struct timespec now;
++
++    if (clock_gettime( CLOCK_REALTIME, &now )) return FALSE;
++    return st->st_mtim.tv_sec < now.tv_sec - DIRCACHE_SETTLED;
++}
++
++/* read the whole directory into a cache slot; returns FALSE if that isn't possible */
++static BOOL dircache_fill( int root_fd, const char *dir_name, const struct stat *st, ULONG64 now )
++{
++    WCHAR buffer[MAX_DIR_ENTRY_LEN];
++    struct dircache_name *names = NULL, *n;
++    unsigned int count = 0, alloc = 0, gen;
++    struct dircache_dir *d;
++    struct dirent *de;
++    DIR *dir;
++    int fd, ret;
++
++    pthread_mutex_lock( &dircache_mutex );
++    gen = dircache_gen;
++    pthread_mutex_unlock( &dircache_mutex );
++
++    if ((fd = openat( root_fd, dir_name, O_RDONLY | O_DIRECTORY )) == -1) return FALSE;
++    if (!(dir = fdopendir( fd )))
++    {
++        close( fd );
++        return FALSE;
++    }
++    while ((de = readdir( dir )))
++    {
++        if (count == alloc)
++        {
++            struct dircache_name *new;
++            if (alloc >= DIRCACHE_MAX || !(new = realloc( names, (alloc = alloc ? alloc * 2 : 64) * sizeof(*names) )))
++                goto failed;
++            names = new;
++        }
++        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
++        if (ret <= 0) continue;
++        n = &names[count];
++        memset( n, 0, sizeof(*n) );
++        if (!(n->wname = malloc( ret * sizeof(WCHAR) )) || !(n->uname = strdup( de->d_name )))
++        {
++            free( n->wname );
++            goto failed;
++        }
++        memcpy( n->wname, buffer, ret * sizeof(WCHAR) );
++        n->wlen = ret;
++        n->hash = dircache_hash( buffer, ret );
++        if (!is_legal_8dot3_name( buffer, ret ))
++        {
++            n->has_short = TRUE;
++            n->short_len = hash_short_file_name( buffer, ret, n->short_name );
++        }
++        count++;
++    }
++    closedir( dir );
++
++    pthread_mutex_lock( &dircache_mutex );
++    if (gen == dircache_gen)  /* nothing created meanwhile */
++    {
++        d = &dircache[dircache_next++ % DIRCACHE_DIRS];
++        if (d->used) dircache_free_dir( d );
++        d->used  = TRUE;
++        d->dev   = st->st_dev;
++        d->ino   = st->st_ino;
++        d->mtime = st->st_mtim;
++        d->stamp = now;
++        d->gen   = gen;
++        d->count = count;
++        d->names = names;
++        names = NULL;
++        count = 0;
++    }
++    pthread_mutex_unlock( &dircache_mutex );
++    free( names );
++    return TRUE;
++
++failed:
++    closedir( dir );
++    while (count--) { free( names[count].wname ); free( names[count].uname ); }
++    free( names );
++    return FALSE;
++}
++
++/* 1: found (unix_name completed and checked), 0: not found, -1: no usable cache (do the normal scan) */
++static int dircache_lookup( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
++                            BOOLEAN is_name_8_dot_3 )
++{
++    const struct dircache_name *n;
++    struct dircache_dir *d;
++    struct stat st;
++    ULONG64 now;
++    int pass, ret = -1;
++
++    if (fstatat( root_fd, unix_name, &st, 0 ) == -1 || !S_ISDIR( st.st_mode )) return -1;
++    now = dircache_now();
++
++    for (pass = 0; pass < 2 && ret == -1; pass++)
++    {
++        char found[MAX_DIR_ENTRY_LEN * 3 + 1];
++        BOOL have = FALSE;
++
++        pthread_mutex_lock( &dircache_mutex );
++        if ((d = dircache_find( &st, now )))
++        {
++            if ((n = dircache_search( d, name, length, is_name_8_dot_3 )) && strlen( n->uname ) < sizeof(found))
++            {
++                strcpy( found, n->uname );
++                have = TRUE;
++            }
++            else if (!n) ret = 0;
++        }
++        pthread_mutex_unlock( &dircache_mutex );
++
++        if (have)
++        {
++            struct stat fst;
++            unix_name[pos - 1] = '/';
++            strcpy( unix_name + pos, found );
++            if (!fstatat( root_fd, unix_name, &fst, AT_SYMLINK_NOFOLLOW )) return 1;
++            /* gone: forget the listing and read the directory again */
++            unix_name[pos - 1] = 0;
++            pthread_mutex_lock( &dircache_mutex );
++            if ((d = dircache_find( &st, now ))) dircache_free_dir( d );
++            pthread_mutex_unlock( &dircache_mutex );
++            ret = -1;
++        }
++        if (ret == -1 && !pass && !have && !d)
++        {
++            if (!dircache_settled( &st ) || !dircache_fill( root_fd, unix_name, &st, now )) break;
++            continue;
++        }
++        if (ret == -1) break;
++    }
++    return ret;
++}
++#else  /* HAVE_STRUCT_STAT_ST_MTIM */
++static void dircache_invalidate(void) { }
++static int dircache_lookup( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
++                            BOOLEAN is_name_8_dot_3 ) { return -1; }
++#endif
++
+ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+                                   BOOLEAN check_case )
+ {
+@@ -2808,6 +3067,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+ 
+     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+ 
++    switch (dircache_lookup( root_fd, unix_name, pos, name, length, is_name_8_dot_3 ))
++    {
++    case 1: return STATUS_SUCCESS;
++    case 0: goto not_found;
++    default: break;
++    }
++
+     /* now look for it through the directory */
+ 
+ #ifdef VFAT_IOCTL_READDIR_BOTH
+@@ -4502,6 +4768,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+             break;
+         }
+ 
++        if (disposition != FILE_OPEN) dircache_invalidate();
++
+         if (io->Information == FILE_CREATED &&
+             ((attributes & XATTR_ATTRIBS_MASK) || name_hidden))
+         {
+@@ -5245,6 +5513,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+                     status = wine_server_call( req );
+                 }
+                 SERVER_END_REQ;
++                dircache_invalidate();
+ 
+             }
+             free( unix_name );
+@@ -5290,6 +5559,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+                     status  = wine_server_call( req );
+                 }
+                 SERVER_END_REQ;
++                dircache_invalidate();
+ 
+             }
+             free( unix_name );

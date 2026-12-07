@@ -1,0 +1,113 @@
+From: ZachFB-Studios
+Subject: [PATCH] kernelbase: Read the calling process's module list directly.
+
+Apps that enumerate their own modules through a real process handle (After Effects: EnumProcessModulesEx on
+OpenProcess(own pid) about twice a second) paid one read_process_memory server round trip per module read, 48k in
+3.5 minutes. When the handle is the calling process and has PROCESS_VM_READ, the module iterator now reads the loader
+list directly, as the GetCurrentProcess() path already did. Covers EnumProcessModulesEx, GetModuleBaseName,
+GetModuleFileNameEx and GetModuleInformation. Faults while copying fail like ReadProcessMemory (ERROR_PARTIAL_COPY).
+---
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+index 07f64bde..687c0d93 100644
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -841,6 +841,7 @@ struct module_iterator
+     LIST_ENTRY            *head;
+     LIST_ENTRY            *current;
+     BOOL                   wow64;
++    BOOL                   self;   /* NEUTRON: real handle to the calling process, read directly */
+     LDR_DATA_TABLE_ENTRY   ldr_module;
+     LDR_DATA_TABLE_ENTRY32 ldr_module32;
+ };
+@@ -853,6 +854,7 @@ static BOOL init_module_iterator_wow64( struct module_iterator *iter, HANDLE pro
+     PEB32 *peb32;
+ 
+     iter->wow64 = TRUE;
++    iter->self = FALSE;
+     if (!set_ntstatus( NtQueryInformationProcess( process, ProcessWow64Information,
+                                                   &peb32, sizeof(peb32), NULL )))
+         return FALSE;
+@@ -869,16 +871,64 @@ static BOOL init_module_iterator_wow64( struct module_iterator *iter, HANDLE pro
+ }
+ 
+ 
++/* NEUTRON self module list: apps enumerate their own modules through a real process handle (After Effects:
++ * EnumProcessModulesEx on OpenProcess(own pid) ~2x per second). Every module read then became a
++ * read_process_memory wineserver round trip (48k in 3.5 minutes). When the handle is the calling process and
++ * carries PROCESS_VM_READ (same result as ReadProcessMemory would give), read the loader list directly, as the
++ * GetCurrentProcess() pseudo-handle path in EnumProcessModulesEx already does. Faults while copying fail the
++ * read like ReadProcessMemory. */
++static BOOL handle_is_readable_self( HANDLE process, const PROCESS_BASIC_INFORMATION *pbi )
++{
++    OBJECT_BASIC_INFORMATION obi;
++
++    if (pbi->UniqueProcessId != GetCurrentProcessId()) return FALSE;
++    if (NtQueryObject( process, ObjectBasicInformation, &obi, sizeof(obi), NULL )) return FALSE;
++    return (obi.GrantedAccess & PROCESS_VM_READ) != 0;
++}
++
++static BOOL read_self( void *dst, const void *src, SIZE_T size )
++{
++    BOOL ok = TRUE;
++    __TRY
++    {
++        memcpy( dst, src, size );
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        SetLastError( ERROR_PARTIAL_COPY );
++        ok = FALSE;
++    }
++    __ENDTRY
++    return ok;
++}
++
+ static BOOL init_module_iterator( struct module_iterator *iter, HANDLE process )
+ {
+     PROCESS_BASIC_INFORMATION pbi;
+     PPEB_LDR_DATA ldr_data;
+ 
+     iter->wow64 = FALSE;
++    iter->self = FALSE;
+     if (!set_ntstatus( NtQueryInformationProcess( process, ProcessBasicInformation,
+                                                   &pbi, sizeof(pbi), NULL )))
+         return FALSE;
+ 
++    if (handle_is_readable_self( process, &pbi ))
++    {
++        ldr_data = NtCurrentTeb()->Peb->LdrData;
++        if (!ldr_data)
++        {
++            SetLastError( ERROR_EMPTY );
++            return FALSE;
++        }
++        if (!read_self( &iter->current, &ldr_data->InLoadOrderModuleList.Flink, sizeof(iter->current) ))
++            return FALSE;
++        iter->head = &ldr_data->InLoadOrderModuleList;
++        iter->process = process;
++        iter->self = TRUE;
++        return TRUE;
++    }
++
+     /* read address of LdrData from PEB */
+     if (!ReadProcessMemory( process, &pbi.PebBaseAddress->LdrData, &ldr_data, sizeof(ldr_data), NULL ))
+         return FALSE;
+@@ -916,9 +966,15 @@ static int module_iterator_next( struct module_iterator *iter )
+         return 1;
+     }
+ 
+-    if (!ReadProcessMemory( iter->process,
+-                            CONTAINING_RECORD(iter->current, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks),
+-                            &iter->ldr_module, sizeof(iter->ldr_module), NULL ))
++    if (iter->self)
++    {
++        if (!read_self( &iter->ldr_module, CONTAINING_RECORD(iter->current, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks),
++                        sizeof(iter->ldr_module) ))
++            return -1;
++    }
++    else if (!ReadProcessMemory( iter->process,
++                                 CONTAINING_RECORD(iter->current, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks),
++                                 &iter->ldr_module, sizeof(iter->ldr_module), NULL ))
+          return -1;
+ 
+     iter->current = iter->ldr_module.InLoadOrderLinks.Flink;
