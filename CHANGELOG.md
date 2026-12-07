@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.10 - 2026-12-07
+
+- **Faster app starts and fewer Wine server round trips, on X11 and Wayland.** Font files, file attributes and directory listings are looked up once instead of over and over, all threads' TLS blocks come from one server request, unchanged window shapes and Vulkan surface queries are skipped, and the module list of the app itself is read directly. On the contributor's machine (apps on mergerfs) After Effects started in 20.5 s instead of 45.7 s, Illustrator in 15.5 s instead of 27.7 s and Photoshop in 18.5 s instead of 29.2 s; on our laptop's local SSD the gain is 2-5%. After Effects no longer shows a stretched frame when a panel resizes between frames. Patches 0220-0227, contributed in #92, thank you.
+- **Wayland mode: floating Photoshop and Illustrator panels are windows of their own** and stay above the main window, and Photoshop builds its panels much faster (the first text layer selection: 8.8 s to 0.4 s). On Hyprland a floating panel can now be dragged by its tab bar; on KDE Plasma it still can't. Patches 0228-0230 contributed in #92; 0231 keeps the panel above the main window on KDE Plasma.
+- This release changes Wine's server protocol: close every LinDobe app before you update.
+
 ## 0.6.9 - 2026-12-07
 
 - **Experimental: Adobe apps on Wine's own Wayland driver.** By default LinDobe runs Wine through XWayland, and that does not change. Wine's native Wayland driver can now be turned on, and Photoshop, Illustrator, After Effects and Acrobat work there: panels, menus, dialogs and their text fields, the Open dialog, and drag and drop from a file manager. Before, After Effects' panels were black, Photoshop's main window could stay blank and its New Document dialog never appeared, and clicks could land in the wrong place. Tested on Hyprland by the contributor and on KDE Plasma 6 by us. Known limits: pen tablets don't draw (the Wayland driver has no tablet input, and WinTab needs X11), Illustrator's AI Assistant panel stays empty, Acrobat's first-run tour bubble is invisible (Esc closes it), and a floating Photoshop panel can't be dragged by its title bar. How to turn it on: [COMPATIBILITY.md](docs/COMPATIBILITY.md); `adobewine setup` keeps the choice. Patches 0215-0219, contributed in #88, thank you.
