@@ -1,0 +1,26 @@
+From: le-birnes
+Subject: [PATCH] winewayland: Only the right Alt key selects the AltGr columns.
+
+The keyboard tables built from the xkb keymap put xkb's level 3 in the Alt and Ctrl+Alt columns, and VK_MENU set
+the Alt bit. xkb layouts give most letters a level-3 symbol (br, de, fr, ...: AltGr+I is U+2192), far more than
+the Windows layouts, so a left Ctrl+Alt shortcut also typed that symbol: Photoshop's Ctrl+Alt+I opened Image Size
+and the queued U+2192 replaced the selected Width value (the field showed empty; Esc then gave "Invalid numeric
+entry"). Alt+letter gave the symbol (Alt+F: U+0111) instead of the letter menu mnemonics need. The Alt bit now
+comes from VK_RMENU, so only AltGr gives level-3 symbols, as with the X11 driver.
+---
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -471,7 +471,12 @@
+     layout->vk2bit[0].ModBits = KBDSHIFT;
+     layout->vk2bit[1].Vk = VK_CONTROL;
+     layout->vk2bit[1].ModBits = KBDCTRL;
+-    layout->vk2bit[2].Vk = VK_MENU;
++    /* Only the right Alt key (AltGr) selects the AltGr columns. xkb layouts put a level-3 symbol on most letters
++     * (br, de, fr, ...: AltGr+I is U+2192), many more than the Windows layouts, so with VK_MENU here left
++     * Ctrl+Alt shortcuts (Photoshop's Ctrl+Alt+I, Image Size) also typed that symbol into the field they opened,
++     * and Alt+letter gave the symbol instead of the letter menu mnemonics need. The X11 driver behaves the same
++     * way: only the key xkb treats as level 3 gives those symbols. */
++    layout->vk2bit[2].Vk = VK_RMENU;
+     layout->vk2bit[2].ModBits = KBDALT;
+ 
+     layout->modifiers.pVkToBit = layout->vk2bit;
