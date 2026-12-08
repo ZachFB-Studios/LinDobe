@@ -133,7 +133,7 @@ Wine's own Wayland driver, close all LinDobe apps, then run
 (Flatpak: `flatpak run --command=adobewine io.github.le_birnes.AdobeWine run reg add ...`). To go back, run the
 same command with `/d x11`. `adobewine setup` keeps your choice. Known limits: pen tablets don't draw (no tablet input in the Wayland driver; WinTab
 needs X11), Illustrator's AI Assistant panel stays empty, Acrobat's first-run tour bubble is invisible (Esc closes
-it), and on KDE Plasma a floating Photoshop panel can't be dragged by its tab bar (since 0.6.10 it can on Hyprland). In Photoshop's Image Size dialog the Width field opens empty: type the value again.
+it), and on KDE Plasma a floating Photoshop panel can't be dragged by its tab bar (since 0.6.10 it can on Hyprland).
 
 ## Adobe app versions
 
