@@ -380,10 +380,10 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0231 (2026-12-07, #92): winewayland: an owned toplevel gets the nearest toplevel up its owner chain as xdg parent,
   not only its direct owner. Photoshop's floating panel (a toplevel since 0228) is owned by its drop shadow, which
   stays a subsurface; with no parent KWin stacked the panel under the main window once that was clicked.
-- 0232 (2026-12-07, contributed): winewayland: when a child window is hidden, every client surface of the toplevel
+- 0233 (2026-12-07, #95, contributed): winewayland: when a child window is hidden, every client surface of the toplevel
   whose window is no longer visible is hidden too. win32u updates only surfaces in use, and Photoshop releases a
   document view's Vulkan surface before it hides the view: the hidden document covered the shown one.
-- 0233 (2026-12-07, contributed): winewayland: the restack lists the toplevel's subtree once and splits only ranges
+- 0234 (2026-12-07, #95, contributed): winewayland: the restack lists the toplevel's subtree once and splits only ranges
   that hold a client surface (one sibling list request each), instead of a get_window_tree request per window
   (~9 ms of wineserver time per restack in Photoshop); no user lock in it (deadlocked with SetWindowPos waiting
   for a window surface lock); WS_CLIPCHILDREN is read on surface update.
