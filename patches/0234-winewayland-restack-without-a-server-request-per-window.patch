@@ -1,0 +1,220 @@
+From: ZachFB-Studios
+Subject: [PATCH] winewayland: Restack without a server request per window and without the user lock.
+
+collect_stack walked the toplevel's window tree with GW_CHILD / GW_HWNDNEXT: one get_window_tree request per
+window, about two thousand per restack for Photoshop's main window (~9 ms of wineserver time each). It now lists
+the subtree once (NtUserBuildHwndList with children: depth first, siblings from the top down), where a subtree
+is a contiguous range, and splits only the ranges that hold a client surface into their children (one sibling
+list request each). 910 restacks: 8.8 s before, 0.53 s now.
+It takes no user lock: the restack runs under a window surface lock (flush) and win_data, and a thread in
+SetWindowPos holds the user lock while it waits for that surface lock. WS_CLIPCHILDREN of a client window is
+read when win32u updates the surface, not during the restack.
+---
+ dlls/winewayland.drv/wayland_surface.c | 126 +++++++++++++++++++++++--
+ dlls/winewayland.drv/waylanddrv.h      |   1 +
+ dlls/winewayland.drv/window.c          |   1 +
+ 3 files changed, 118 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 75aa37f7..0aa91942 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -920,12 +920,91 @@ static struct wayland_client_surface *shown_client(HWND hwnd, HWND toplevel)
+     return client;
+ }
+ 
+-/* Client surfaces (and wl11 GDI overlays) of a toplevel in paint order: a window's own, then for each child from
+- * the bottom of the z-order up (GW_CHILD is the topmost child) its overlay and its own subtree. Every one is a
+- * subsurface of the toplevel's wl_surface. rebuild: create / move the overlays, else only look the existing ones
+- * up. Called with win_data_mutex held (recursive). */
+-static void collect_stack(struct wayland_surface *surface, HWND hwnd, struct stack_entry *out, int *count, int max,
+-                          int depth, BOOL rebuild)
++/* The window tree under a toplevel without a request per window. Walking it with GW_CHILD / GW_HWNDNEXT took one
++ * get_window_tree request per window, two thousand per restack for Photoshop's main window (~9 ms of wineserver
++ * time each). NtUserBuildHwndList with children lists every descendant depth first (a window, then its subtree;
++ * siblings from the top of the z-order down), so a subtree is a contiguous range of that list, and only a range
++ * that holds a client surface is split into its children (one sibling list request each). Only server requests
++ * and win_data lookups: the restack runs under a window surface lock (flush) and win_data, and win32u's user lock
++ * taken here (NtUserGetAncestor) deadlocked with a thread in SetWindowPos that holds it and waits for that surface
++ * lock (Illustrator, Preferences). */
++struct hwnd_list
++{
++    HWND *hwnd;
++    int n;
++    int *has_client;   /* prefix count of shown client surfaces: has_client[i] = number in [0, i) */
++};
++
++static HWND *build_hwnd_list(HWND hwnd, BOOL children, int *count)
++{
++    ULONG size = 256, got = 0;
++    HWND *list = NULL;
++
++    for (;;)
++    {
++        free(list);
++        if (!(list = malloc(size * sizeof(*list)))) return NULL;
++        if (!NtUserBuildHwndList(0, hwnd, children, FALSE, 0, size, list, &got)) break;
++        if (got <= size) { free(list); return NULL; }
++        size = got + 64;   /* windows were added meanwhile */
++    }
++    *count = got - 1;   /* the list ends with HWND_BOTTOM */
++    return list;
++}
++
++/* children of the window whose subtree (without itself) is list[lo, hi); lo is its topmost child */
++static BOOL collect_range(struct wayland_surface *surface, const struct hwnd_list *tree, HWND parent, int lo, int hi,
++                          struct stack_entry *out, int *count, int max, int depth, BOOL rebuild)
++{
++    struct wayland_client_surface *client = shown_client(parent, surface->hwnd);
++    BOOL overlays = client && client->clip_children;
++    int nkids, i, *pos;
++    HWND *kids;
++    BOOL ret = TRUE;
++
++    if (lo >= hi || depth > 32) return TRUE;
++    if (!overlays && tree->has_client[hi] == tree->has_client[lo]) return TRUE;   /* nothing below */
++    if (!(kids = build_hwnd_list(tree->hwnd[lo], FALSE, &nkids))) return FALSE;
++    if (!(pos = malloc((nkids + 1) * sizeof(*pos)))) { free(kids); return FALSE; }
++
++    /* each child's subtree starts at the child, in z order */
++    for (i = 0, pos[0] = lo; i < nkids; i++)
++    {
++        int at = i ? pos[i - 1] + 1 : lo;
++        while (at < hi && tree->hwnd[at] != kids[i]) at++;
++        if (at >= hi) { ret = FALSE; goto done; }   /* changed meanwhile */
++        pos[i] = at;
++    }
++    pos[nkids] = hi;
++
++    for (i = nkids - 1; i >= 0 && ret; i--)   /* bottom of the z-order up */
++    {
++        HWND kid = kids[i];
++        struct wayland_client_surface *kid_client = shown_client(kid, surface->hwnd);
++
++        if (overlays && *count < max && !kid_client && NtUserIsWindowVisible(kid))
++        {
++            struct wayland_gdi_overlay *overlay = NULL;
++            RECT rect;
++
++            if (!rebuild) overlay = gdi_overlay_find(surface, kid);
++            else if (gdi_overlay_rect(surface, kid, &client->rect, &rect)) overlay = gdi_overlay_get(surface, kid, &rect);
++            if (overlay) out[(*count)++] = (struct stack_entry){ overlay->wl_surface, overlay->wl_subsurface, NULL, kid };
++        }
++        if (kid_client && *count < max)
++            out[(*count)++] = (struct stack_entry){ kid_client->wl_surface, kid_client->wl_subsurface, kid_client, kid };
++        ret = collect_range(surface, tree, kid, pos[i] + 1, pos[i + 1], out, count, max, depth + 1, rebuild);
++    }
++
++done:
++    free(pos);
++    free(kids);
++    return ret;
++}
++
++/* the same by GW_CHILD / GW_HWNDNEXT, if the list could not be had */
++static void collect_stack_slow(struct wayland_surface *surface, HWND hwnd, struct stack_entry *out, int *count,
++                               int max, int depth, BOOL rebuild)
+ {
+     struct wayland_client_surface *client = shown_client(hwnd, surface->hwnd);
+     BOOL overlays = FALSE;
+@@ -935,7 +1014,7 @@ static void collect_stack(struct wayland_surface *surface, HWND hwnd, struct sta
+     if (client && *count < max)
+     {
+         out[(*count)++] = (struct stack_entry){ client->wl_surface, client->wl_subsurface, client, hwnd };
+-        overlays = (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CLIPCHILDREN);
++        overlays = client->clip_children;
+     }
+     if (depth > 32 || !(child = NtUserGetWindowRelative(hwnd, GW_CHILD))) return;
+     if (!(kids = malloc(size * sizeof(*kids)))) return;
+@@ -962,11 +1041,37 @@ static void collect_stack(struct wayland_surface *surface, HWND hwnd, struct sta
+             else if (gdi_overlay_rect(surface, kid, &client->rect, &rect)) overlay = gdi_overlay_get(surface, kid, &rect);
+             if (overlay) out[(*count)++] = (struct stack_entry){ overlay->wl_surface, overlay->wl_subsurface, NULL, kid };
+         }
+-        collect_stack(surface, kid, out, count, max, depth + 1, rebuild);
++        collect_stack_slow(surface, kid, out, count, max, depth + 1, rebuild);
+     }
+     free(kids);
+ }
+ 
++static void collect_stack(struct wayland_surface *surface, struct stack_entry *out, int *count, int max, BOOL rebuild)
++{
++    struct wayland_client_surface *client = shown_client(surface->hwnd, surface->hwnd);
++    struct hwnd_list tree;
++    int i, start = *count;
++
++    if (client && *count < max)
++        out[(*count)++] = (struct stack_entry){ client->wl_surface, client->wl_subsurface, client, surface->hwnd };
++    if ((tree.hwnd = build_hwnd_list(surface->hwnd, TRUE, &tree.n)) &&
++        (tree.has_client = malloc((tree.n + 1) * sizeof(int))))
++    {
++        for (i = 0, tree.has_client[0] = 0; i < tree.n; i++)
++            tree.has_client[i + 1] = tree.has_client[i] + !!shown_client(tree.hwnd[i], surface->hwnd);
++        if (collect_range(surface, &tree, surface->hwnd, 0, tree.n, out, count, max, 0, rebuild))
++        {
++            free(tree.has_client);
++            free(tree.hwnd);
++            return;
++        }
++        free(tree.has_client);
++    }
++    free(tree.hwnd);
++    *count = start;   /* the tree changed meanwhile: walk it window by window */
++    collect_stack_slow(surface, surface->hwnd, out, count, max, 0, rebuild);
++}
++
+ #define MAX_STACKED_CLIENTS 512
+ 
+ /* The topmost client surface or overlay of a toplevel (owned popups go above it), or NULL. */
+@@ -977,7 +1082,7 @@ static struct wl_surface *wayland_surface_top_client(struct wayland_surface *sur
+     int count = 0;
+ 
+     if (!(list = malloc(MAX_STACKED_CLIENTS * sizeof(*list)))) return NULL;
+-    collect_stack(surface, surface->hwnd, list, &count, MAX_STACKED_CLIENTS, 0, FALSE);
++    collect_stack(surface, list, &count, MAX_STACKED_CLIENTS, FALSE);
+     if (count) top = list[count - 1].wl_surface;
+     free(list);
+     return top;
+@@ -997,7 +1102,7 @@ static void restack_with_contents(struct wayland_surface *surface, struct waylan
+ 
+     if (!(list = malloc(MAX_STACKED_CLIENTS * sizeof(*list)))) return;
+     for (i = 0; i < surface->overlay_count; i++) surface->overlays[i].used = FALSE;
+-    collect_stack(surface, surface->hwnd, list, &count, MAX_STACKED_CLIENTS, 0, TRUE);
++    collect_stack(surface, list, &count, MAX_STACKED_CLIENTS, TRUE);
+     for (i = 0; i < count; i++)
+     {
+         wl_subsurface_place_above(list[i].wl_subsurface, below);
+@@ -1595,6 +1700,7 @@ static void wayland_client_surface_update(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+     if(toplevel) visible = NtUserIsWindowVisible(hwnd);
++    surface->clip_children = !!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CLIPCHILDREN);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+     /* Only the window's current client surface is shown. A window can have two (After Effects' viewer:
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index be898f48..dd261003 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -266,6 +266,7 @@ struct wayland_client_surface
+     struct wp_color_management_surface_v1 *color_management;
+     BOOL needs_restack;   /* new subsurface: put the toplevel's client surfaces back in paint order */
+     BOOL hidden;          /* kept mapped below the toplevel surface (see wayland_client_surface_hide) */
++    BOOL clip_children;   /* the window has WS_CLIPCHILDREN (read on update: the restack can't take the user lock) */
+     struct wl_surface *parent_surface;
+ };
+ 
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 2a6154a7..0e037304 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1074,6 +1074,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+     void *owner;
+ 
+     if(toplevel) visible = NtUserIsWindowVisible(hwnd);
++    new_client->clip_children = !!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CLIPCHILDREN);
+     owner = NtUserGetProp(hwnd, vkd3d_present_prop);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+-- 
+2.56.1
+

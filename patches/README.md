@@ -383,6 +383,13 @@ All other 84 patches are byte-identical copies of wine/patches (some apply at a 
 - 0232 (2026-12-07): winewayland: only the right Alt key (AltGr) selects the KBD tables' AltGr columns. xkb level 3
   has symbols on most letters (br, de, fr: AltGr+I is U+2192), so left Ctrl+Alt shortcuts typed them: Photoshop's
   Ctrl+Alt+I left the Image Size Width field empty, and Alt+F gave U+0111 instead of the menu mnemonic 'f'.
+- 0233 (2026-12-07, #95, contributed): winewayland: when a child window is hidden, every client surface of the toplevel
+  whose window is no longer visible is hidden too. win32u updates only surfaces in use, and Photoshop releases a
+  document view's Vulkan surface before it hides the view: the hidden document covered the shown one.
+- 0234 (2026-12-07, #95, contributed): winewayland: the restack lists the toplevel's subtree once and splits only ranges
+  that hold a client surface (one sibling list request each), instead of a get_window_tree request per window
+  (~9 ms of wineserver time per restack in Photoshop); no user lock in it (deadlocked with SetWindowPos waiting
+  for a window surface lock); WS_CLIPCHILDREN is read on surface update.
 - patches-deps/dxvk-3.1.1-lock-allocator-for-imports.patch (2026-11-19): backport of upstream DXVK 0847af33b7
   (lock the allocator for imported and sparse allocations). Audition's effect dialogs froze after a free-list race
   in DXVK's allocator; 207 of 207 dialogs open in one session with it.

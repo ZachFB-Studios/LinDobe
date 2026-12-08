@@ -190,5 +190,7 @@ to WineHQ; help with that is very welcome.
 | 0230 | winewayland | Native Wayland driver: no window-tree walk per child window move; Photoshop's 9 s stall on the first text layer selection is gone. Contributed (#92) |
 | 0231 | winewayland | Native Wayland driver: a floating panel's parent is its nearest owner that is a window of its own, so KWin keeps it above the main window (Photoshop's panel is owned by its drop shadow). Follow-up to 0228 (#92) |
 | 0232 | winewayland | Native Wayland driver: only the right Alt key (AltGr) types AltGr symbols, so Ctrl+Alt shortcuts no longer type a symbol into the dialog they open (Photoshop Image Size: empty Width field) and Alt+letter menu shortcuts work |
+| 0233 | winewayland | Native Wayland driver: a hidden window's client surface is hidden even when the app released it first; Photoshop's document tabs (Edit Contents, Ctrl+Tab) show the right document. Contributed (#95) |
+| 0234 | winewayland | Native Wayland driver: the restack lists the window tree in a few server requests instead of one per window, and takes no user lock. Contributed (#95) |
 
 DXVK (patches-deps): `dxvk-3.1.1-lock-allocator-for-imports.patch` backports upstream DXVK 0847af33b7, locking the allocator for imported and sparse allocations; Audition's effect dialogs no longer freeze (207 of 207 in one session).
