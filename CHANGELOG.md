@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.11 - 2026-12-07
+
+- **Wayland mode: Ctrl+Alt shortcuts no longer type a symbol.** Most Linux keyboard layouts (Brazilian, German, French and others) put a symbol on almost every letter with AltGr, and Wayland mode treated Ctrl+Alt like AltGr. So Photoshop's Ctrl+Alt+I opened Image Size and also typed "→" over the Width value, leaving the field empty; Esc then gave "Invalid numeric entry". Alt+letter shortcuts for menus (Alt+F for File) did nothing for the same reason. Only the AltGr key types those symbols now, as in the default X11 mode (patch 0232).
+
 ## 0.6.10 - 2026-12-07
 
 - **Faster app starts and fewer Wine server round trips, on X11 and Wayland.** Font files, file attributes and directory listings are looked up once instead of over and over, all threads' TLS blocks come from one server request, unchanged window shapes and Vulkan surface queries are skipped, and the module list of the app itself is read directly. On the contributor's machine (apps on mergerfs) After Effects started in 20.5 s instead of 45.7 s, Illustrator in 15.5 s instead of 27.7 s and Photoshop in 18.5 s instead of 29.2 s; on our laptop's local SSD the gain is 2-5%. After Effects no longer shows a stretched frame when a panel resizes between frames. Patches 0220-0227, contributed in #92, thank you.
