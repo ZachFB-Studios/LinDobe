@@ -30,7 +30,7 @@ optdepends=(
 )
 source=("adobewine-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz"
         "https://dl.winehq.org/wine/source/11.x/wine-${_winever}.tar.xz")
-sha256sums=('da178590230d7506a1017c59ef5ff33faba58a59009e0734604689d63862f3a7'
+sha256sums=('76c8a5fcce09558273606469bece2f1a5562816d7082bb4e6bbfaaa1ff51c0f3'
             'eac8ca448f9c0087f963026b4dc276d1e2b7fbb64056edc093e59bbb7e56fe28')
 
 prepare() {
