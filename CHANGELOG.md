@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.12 - 2026-12-07
+
+- **Wayland mode: Photoshop shows the document you switched to.** After Edit Contents on a smart object, or Ctrl+Tab between documents, the canvas could keep showing the other document (or go black), because Photoshop releases a document view's GPU surface before hiding it and that surface stayed on screen. Hidden views are now hidden on screen too (patch 0233, contributed in #95).
+- **Wayland mode: less work each time windows are restacked.** The window tree is listed in a few Wine server requests instead of one per window (about two thousand for Photoshop's main window), so selecting layers and switching documents is lighter on the Wine server (patch 0234, contributed in #95).
+- The default X11 mode is unchanged.
+
 ## 0.6.11 - 2026-12-07
 
 - **Wayland mode: Ctrl+Alt shortcuts no longer type a symbol.** Most Linux keyboard layouts (Brazilian, German, French and others) put a symbol on almost every letter with AltGr, and Wayland mode treated Ctrl+Alt like AltGr. So Photoshop's Ctrl+Alt+I opened Image Size and also typed "→" over the Width value, leaving the field empty; Esc then gave "Invalid numeric entry". Alt+letter shortcuts for menus (Alt+F for File) did nothing for the same reason. Only the AltGr key types those symbols now, as in the default X11 mode (patch 0232).
